@@ -43,11 +43,27 @@ def render_specimen_pdf(
         img_doc = fitz.open()
         img_page = img_doc.new_page(width=595, height=842)
         img_page.insert_image(fitz.Rect(0, 0, 595, 842), stream=buf.getvalue())
-        img_doc.set_metadata({"title": title, "author": "kyc-assistant-synthetic", "creationDate": "D:20261001000000Z", "modDate": "D:20261001000000Z"})
-        img_doc.save(str(output_path), garbage=0, deflate=False, no_new_id=True)
-        img_doc.close()
+        _save_deterministic_pdf(img_doc, output_path, title)
     else:
-        doc.set_metadata({"title": title, "author": "kyc-assistant-synthetic", "creationDate": "D:20261001000000Z", "modDate": "D:20261001000000Z"})
-        doc.save(str(output_path), garbage=0, deflate=False, no_new_id=True)
-        doc.close()
+        _save_deterministic_pdf(doc, output_path, title)
     return output_path
+
+
+def _save_deterministic_pdf(doc: fitz.Document, output_path: Path, title: str) -> None:
+    """Save a PDF with fixed metadata and trailer /ID for byte-reproducible hashes."""
+    doc.set_metadata(
+        {
+            "title": title,
+            "author": "kyc-assistant-synthetic",
+            "creationDate": "D:20261001000000Z",
+            "modDate": "D:20261001000000Z",
+        }
+    )
+    doc.del_xml_metadata()
+    doc.xref_set_key(
+        -1,
+        "ID",
+        "[<00000000000000000000000000000000><00000000000000000000000000000000>]",
+    )
+    doc.save(str(output_path), garbage=0, deflate=False, no_new_id=True)
+    doc.close()
