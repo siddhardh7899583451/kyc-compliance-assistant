@@ -1,10 +1,13 @@
 """Synthetic SPECIMEN PDF generator using PyMuPDF (fitz) + Pillow (zero extra binaries)."""
 
 import io
+import re
 from pathlib import Path
 
 import pymupdf as fitz
 from PIL import Image, ImageFilter
+
+_FZ_IMG_RE = re.compile(rb"/fzImg[^\s/<>\[\]]+")
 
 
 def render_specimen_pdf(
@@ -49,8 +52,42 @@ def render_specimen_pdf(
     return output_path
 
 
+def _normalize_image_resource_names(doc: fitz.Document) -> None:
+    """Replace PyMuPDF's process-counter /fzImg-... names with deterministic /fzImg0, /fzImg1, ..."""
+    for page_idx in range(len(doc)):
+        page = doc[page_idx]
+        renames: dict[bytes, bytes] = {}
+        for img in page.get_images(full=True):
+            name = img[7]
+            if name.startswith("fzImg"):
+                key = b"/" + name.encode("ascii")
+                if key not in renames:
+                    renames[key] = f"/fzImg{len(renames)}".encode("ascii")
+        if not renames:
+            continue
+
+        def _replace(match: re.Match[bytes], mapping: dict[bytes, bytes] = renames) -> bytes:
+            token = match.group(0)
+            return mapping.get(token, token)
+
+        res_key = doc.xref_get_key(page.xref, "Resources")
+        target_xref = int(res_key[1].split()[0]) if res_key[0] == "xref" else page.xref
+        obj_text = doc.xref_object(target_xref, compressed=False).encode("latin-1")
+        updated_text = _FZ_IMG_RE.sub(_replace, obj_text)
+        if updated_text != obj_text:
+            doc.update_object(target_xref, updated_text.decode("latin-1"))
+
+        for c_xref in page.get_contents():
+            stream = doc.xref_stream(c_xref)
+            if stream:
+                updated_stream = _FZ_IMG_RE.sub(_replace, stream)
+                if updated_stream != stream:
+                    doc.update_stream(c_xref, updated_stream)
+
+
 def _save_deterministic_pdf(doc: fitz.Document, output_path: Path, title: str) -> None:
-    """Save a PDF with fixed metadata and trailer /ID for byte-reproducible hashes."""
+    """Save a PDF with fixed metadata, image resource names, and trailer /ID."""
+    _normalize_image_resource_names(doc)
     doc.set_metadata(
         {
             "title": title,
