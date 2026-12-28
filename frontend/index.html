@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KYC &amp; Compliance Case Desk</title>
+  <link rel="stylesheet" href="/assets/css/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon">K</div>
+        <div>
+          <h1>KYC &amp; Compliance Case Desk</h1>
+          <small>Offline scripted &middot; Synthetic SPECIMEN data &middot; Quote-grounded verification</small>
+        </div>
+      </div>
+      <div class="role-switch" role="group" aria-label="Active role">
+        <button class="role-btn active" data-role="maker" id="roleMaker">Maker &middot; Submit</button>
+        <button class="role-btn" data-role="checker" id="roleChecker">Checker &middot; Decide</button>
+      </div>
+      <nav class="top-links" id="topNav">
+        <a class="top-link" href="#workspace" data-tab="workspace">Workspace</a>
+        <a class="top-link" href="#studio" data-tab="studio">Fake Data Studio</a>
+        <a class="top-link" href="/docs" target="_blank" rel="noopener">API Docs &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="kpi-grid" aria-label="Queue metrics">
+      <div class="kpi">
+        <div class="kpi-label">Submitted Cases</div>
+        <div class="kpi-value" id="kpiTotal">0</div>
+        <div class="kpi-sub" id="kpiSamples">Loading sample pack&hellip;</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Auto-Cleared</div>
+        <div class="kpi-value" id="kpiAuto" style="color:var(--pass)">0</div>
+        <div class="kpi-sub">All checks PASS, none UNKNOWN</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Awaiting Review</div>
+        <div class="kpi-value" id="kpiPending" style="color:var(--warn)">0</div>
+        <div class="kpi-sub">Pending checker decision</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Decided</div>
+        <div class="kpi-value" id="kpiDecided" style="color:var(--info)">0</div>
+        <div class="kpi-sub">Approved or rejected</div>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <aside class="stack">
+        <section class="card">
+          <h2>Submit a Sample Case</h2>
+          <div class="muted">Filter the 60 seeded SPECIMEN cases, then submit one as a Maker.</div>
+          <div class="chips" id="sampleFilters">
+            <button class="chip active" data-sfilter="ALL">All</button>
+            <button class="chip" data-sfilter="AUTO_CLEARED">Clean</button>
+            <button class="chip" data-sfilter="REVIEW_QUEUE">Review</button>
+            <button class="chip" data-sfilter="REJECTED_PENDING_CONFIRMATION">Reject</button>
+          </div>
+          <label class="field-label" for="sampleSelect">Specimen case</label>
+          <select id="sampleSelect"></select>
+          <button class="btn full" id="submitBtn">Submit Sample to Review</button>
+          <div class="chips" style="margin-top:10px">
+            <button class="chip" id="quickClean">+ Quick Clean</button>
+            <button class="chip" id="quickInjection">+ Quick Injection</button>
+            <button class="chip" id="quickReject">+ Quick Reject</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <h2 style="margin:0">Submitted Cases</h2>
+            <button class="btn secondary sm" id="refreshBtn">Refresh</button>
+          </div>
+          <input type="text" id="queueSearch" placeholder="Search case ID or route&hellip;" style="margin-top:10px">
+          <div class="chips" id="queueFilters">
+            <button class="chip active" data-qfilter="ALL">All</button>
+            <button class="chip" data-qfilter="PENDING">Needs Review</button>
+            <button class="chip" data-qfilter="AUTO">Auto-Cleared</button>
+            <button class="chip" data-qfilter="DECIDED">Decided</button>
+          </div>
+          <div id="queueList" class="queue-list">
+            <div class="muted" style="padding:12px 0">Loading submitted cases&hellip;</div>
+          </div>
+        </section>
+      </aside>
+
+      <section class="card" id="detailCard">
+        <div class="empty">
+          <div class="empty-icon">📋</div>
+          <h3>Select or submit a KYC case</h3>
+          <p class="muted" style="max-width:420px;margin:0 auto">Pick a synthetic case from the left panel to inspect deterministic checks, quote-grounded PDF extractions, policy citations, and the immutable audit trail.</p>
+        </div>
+      </section>
+    </div>
+
+    <!-- Fake Data Studio -->
+    <section id="studioPanel" class="studio-panel" style="display:none">
+      <div class="studio-header">
+        <h2>Fake Data Studio</h2>
+        <p class="muted">Create synthetic SPECIMEN cases only. All data is scripted, marked SPECIMEN, and excluded from frozen benchmark counts.</p>
+      </div>
+
+      <div class="workspace">
+        <aside class="stack">
+          <section class="card">
+            <h2>Generate Seeded Pack</h2>
+            <div class="muted">Regenerates the 60-case frozen benchmark pack deterministically (seed 42 default).</div>
+            <label class="field-label" for="studioSeed">Seed</label>
+            <input type="number" id="studioSeed" value="42" min="0">
+            <button class="btn full" id="genPackBtn">Generate Seeded Pack</button>
+            <div class="notice warn" style="margin-top:10px">
+              <strong>Explicit action.</strong> This overwrites <code>data/specimens/cases.json</code> and reloads the in-memory pack. Benchmark counts (60 cases, 21 auto-cleared) are preserved.
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 style="display:flex;justify-content:space-between;align-items:center;gap:8px">Custom Samples
+              <button class="btn secondary sm" id="refreshCustomBtn">Refresh</button>
+            </h2>
+            <div id="customList" class="queue-list">
+              <div class="muted" style="padding:14px 4px;text-align:center">Loading custom samples&hellip;</div>
+            </div>
+          </section>
+        </aside>
+
+        <section class="card" id="studioDetail">
+          <div class="empty">
+            <div class="empty-icon">🧪</div>
+            <h3>Create or edit a custom synthetic case</h3>
+            <p class="muted">Choose a scenario and fill the editable fields. Documents render as SPECIMEN PDFs under <code>data/specimens/custom/&lt;case_id&gt;/</code>.</p>
+          </div>
+        </section>
+      </div>
+
+      <div id="studioForm" style="display:none;margin-top:18px">
+        <div class="card">
+          <h2 id="studioFormTitle">Create Custom Case</h2>
+          <form id="studioFormEl">
+            <input type="hidden" id="studioCaseId">
+            <div class="field-row">
+              <div>
+                <label class="field-label" for="studioApplicantType">Applicant type</label>
+                <select id="studioApplicantType">
+                  <option value="individual">Individual</option>
+                  <option value="corporate">Corporate</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="studioScenario">Scenario</label>
+                <select id="studioScenario"></select>
+              </div>
+            </div>
+            <div class="chips" id="studioScenarioMeta" style="margin-top:8px"></div>
+            <label class="field-label" for="studioLabel">Label</label>
+            <input type="text" id="studioLabel" placeholder="Optional custom label">
+            <div class="field-grid">
+              <div><label class="field-label" for="studioName">Name</label><input type="text" id="studioName" value="Alex Morgan"></div>
+              <div><label class="field-label" for="studioDob">Date of birth</label><input type="text" id="studioDob" value="1990-05-14"></div>
+              <div><label class="field-label" for="studioPassportExpiry">Passport expiry</label><input type="text" id="studioPassportExpiry" value="2031-04-12"></div>
+              <div><label class="field-label" for="studioAddress">Address</label><input type="text" id="studioAddress" value="12 Example Road, London SW1A 1AA"></div>
+              <div><label class="field-label" for="studioAddressDate">Address date</label><input type="text" id="studioAddressDate" value="2026-09-01"></div>
+              <div><label class="field-label" for="studioIban">IBAN</label><input type="text" id="studioIban" value="GB82WEST12345698765432"></div>
+              <div><label class="field-label" for="studioBic">BIC</label><input type="text" id="studioBic" value="WESTGB2L"></div>
+              <div><label class="field-label" for="studioCompanyStatus">Company status</label><select id="studioCompanyStatus"><option>ACTIVE</option><option>DISSOLVED</option></select></div>
+              <div>
+                <label class="field-label" for="studioIsDirector">Applicant is director</label>
+                <select id="studioIsDirector"><option value="true">Yes</option><option value="false">No</option></select>
+              </div>
+              <div><label class="field-label" for="studioOwnershipChain">Ownership chain</label><input type="text" id="studioOwnershipChain" value="60,70" placeholder="e.g. 60,70"></div>
+              <div><label class="field-label" for="studioRegistryDate">Registry date</label><input type="text" id="studioRegistryDate" value="2026-10-01"></div>
+            </div>
+            <div id="studioPreview" class="notice" style="margin-top:10px"></div>
+            <div class="decision-actions" style="margin-top:14px">
+              <button class="btn" id="studioCreateBtn">Create Custom Case</button>
+              <button class="btn secondary" id="studioUpdateBtn" style="display:none">Update Custom Case</button>
+              <button class="btn secondary" id="studioCancelBtn" style="display:none">Cancel</button>
+              <button class="btn reject" id="studioDeleteBtn" style="display:none;float:right">Delete</button>
+            </div>
+          </form>
+        </div>
+        <div id="studioCreated" class="card" style="margin-top:14px;display:none">
+          <h2>Created</h2>
+          <div id="studioCreatedMeta" class="muted"></div>
+          <div id="studioCreatedDocs" class="doc-grid"></div>
+          <div class="decision-actions" style="margin-top:10px">
+            <button class="btn info" id="studioSubmitBtn">Submit to Review Queue</button>
+            <button class="btn secondary" id="studioEditBtn">Edit This Case</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/assets/js/api.js"></script>
+  <script type="module" src="/assets/js/state.js"></script>
+  <script type="module" src="/assets/js/ui.js"></script>
+  <script type="module" src="/assets/js/studio.js"></script>
+  <script type="module" src="/assets/js/main.js"></script>
+</body>
+</html>

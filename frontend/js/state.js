@@ -1,0 +1,33 @@
+/* Application state */
+
+export const state = {
+  role: "maker",
+  samples: [],
+  sampleFilter: "ALL",
+  cases: [],
+  queueFilter: "ALL",
+  queueSearch: "",
+  selectedId: null,
+  selectedCase: null,
+  etag: null,
+  audit: [],
+  activeTab: "overview",
+  checkFilter: "ALL",
+  lastQuestion: null,
+  showRawAudit: false,
+
+  // studio
+  customSamples: [],
+  studioFilter: "ALL",
+  studioCreating: false,
+  editingCaseId: null,
+  createdCase: null,
+};
+
+export function setRole(role) {
+  state.role = role;
+  const maker = document.getElementById("roleMaker");
+  const checker = document.getElementById("roleChecker");
+  if (maker) maker.classList.toggle("active", role === "maker");
+  if (checker) checker.classList.toggle("active", role === "checker");
+}

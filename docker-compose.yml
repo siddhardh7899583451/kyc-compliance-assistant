@@ -1,0 +1,10 @@
+services:
+  kyc-assistant:
+    build: .
+    ports:
+      - "8001:8001"
+    environment:
+      KYC_MAKER_TOKEN: ${KYC_MAKER_TOKEN:-dev-maker-token}
+      KYC_CHECKER_TOKEN: ${KYC_CHECKER_TOKEN:-dev-checker-token}
+    volumes:
+      - ./data:/app/data

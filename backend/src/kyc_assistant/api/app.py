@@ -1,0 +1,532 @@
+"""FastAPI service for KYC intake, policy questions, decisions, and audit."""
+
+import json
+import re
+from datetime import UTC
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from kyc_assistant.api.auth import Actor, get_actor, validate_runtime_auth_config
+from kyc_assistant.db.sample_repo import CustomSampleRepository
+from kyc_assistant.db.sqlite_repo import SQLiteRepository, VersionConflictError
+from kyc_assistant.fixtures.custom_samples import CORPORATE_SCENARIOS, SCENARIOS, KycSampleInput, build_custom_kyc_case
+from kyc_assistant.fixtures.generator import generate_dataset
+from kyc_assistant.models.enums import CaseRoute
+from kyc_assistant.paths import DATA_DIR, FRONTEND_DIR
+from kyc_assistant.pipeline.case_engine import evaluate_case
+from kyc_assistant.pipeline.document_review import (
+    build_case_from_extractions,
+    inspect_case_documents,
+    is_live_reader,
+    resolve_reader,
+)
+from kyc_assistant.pipeline.ocr import ocr_available
+from kyc_assistant.rag.assistant import PolicyAssistant
+from pydantic import BaseModel, ConfigDict
+
+
+class CaseSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case_id: str
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    outcome: Literal["approve", "reject", "request_info"]
+    note: str = ""
+
+
+class QuestionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str
+
+
+class CustomSampleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    spec: KycSampleInput
+    case_id: str | None = None
+
+
+class CustomSampleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    spec: KycSampleInput
+
+
+class GenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    seed: int = 42
+
+
+_CUSTOM_ID_RE = re.compile(r"^custom-kyc-[a-z0-9-]{3,32}$")
+
+
+def _redact(text: str) -> str:
+    text = re.sub(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", "[REDACTED_IBAN]", text, flags=re.I)
+    text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[REDACTED_EMAIL]", text)
+    text = re.sub(r"\b(?:\+?\d[\d -]{8,}\d)\b", "[REDACTED_PHONE]", text)
+    return text[:500]
+
+
+def _iso_now() -> str:
+    from datetime import datetime
+
+    return datetime.now(UTC).isoformat()
+
+
+def _generate_case_id(existing: set[str], desired: str | None) -> str:
+    if desired:
+        if not _CUSTOM_ID_RE.fullmatch(desired):
+            raise HTTPException(
+                status_code=422,
+                detail="Custom KYC sample IDs must match '^custom-kyc-[a-z0-9-]{3,32}$'",
+            )
+        if desired in existing:
+            raise HTTPException(status_code=409, detail=f"Custom sample '{desired}' already exists")
+        return desired
+    import hashlib
+
+    suffix = hashlib.sha256(_iso_now().encode("utf-8")).hexdigest()[:8]
+    candidate = f"custom-kyc-{suffix}"
+    while candidate in existing:
+        suffix = hashlib.sha256((_iso_now() + suffix).encode("utf-8")).hexdigest()[:8]
+        candidate = f"custom-kyc-{suffix}"
+    return candidate
+
+
+def create_app(
+    *,
+    db_path: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    frontend_dir: Path | str | None = None,
+    reader=None,
+) -> FastAPI:
+    validate_runtime_auth_config()
+    if db_path is None:
+        db_path = DATA_DIR / "kyc_assistant.db"
+    if data_dir is None:
+        data_dir = DATA_DIR / "specimens"
+    if frontend_dir is None:
+        frontend_dir = FRONTEND_DIR
+
+    active_reader = reader if reader is not None else resolve_reader()
+    data_root = Path(data_dir)
+    cases_path = data_root / "cases.json"
+    if not cases_path.exists():
+        generate_dataset(data_root, seed=42)
+    source_cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    cases_by_id = {case["case_id"]: case for case in source_cases}
+    repo = SQLiteRepository(db_path)
+    custom_repo = CustomSampleRepository(db_path)
+    rag = PolicyAssistant()
+    app = FastAPI(title="KYC & Compliance Document Assistant", version="1.0.0")
+
+    import logging
+    import os
+    import time
+    from collections import defaultdict, deque
+
+    _logger = logging.getLogger("kyc_assistant.api")
+    _max_payload_bytes = 1_048_576  # 1 MiB safety limit
+    _rate_limit = int(os.getenv("KYC_RATE_LIMIT_PER_MIN", "0") or "0")
+    _hits: dict[str, deque[float]] = defaultdict(deque)
+    _last_prune = [0.0]
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        import uuid
+
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        start = time.perf_counter()
+        if request.url.path.startswith("/v1/"):
+            content_length = request.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > _max_payload_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "type": "about:blank",
+                        "title": "Payload Too Large",
+                        "status": 413,
+                        "detail": f"Request payload exceeds {_max_payload_bytes} bytes",
+                    },
+                    headers={"X-Request-ID": request_id},
+                    media_type="application/problem+json",
+                )
+        if _rate_limit > 0 and request.url.path.startswith("/v1/"):
+            now = time.monotonic()
+            if now - _last_prune[0] > 60.0 or len(_hits) > 1024:
+                stale = [ip for ip, q in _hits.items() if not q or now - q[-1] > 60.0]
+                for ip in stale:
+                    _hits.pop(ip, None)
+                _last_prune[0] = now
+            client_ip = request.client.host if request.client else "unknown"
+            bucket = _hits[client_ip]
+            while bucket and now - bucket[0] > 60.0:
+                bucket.popleft()
+            if len(bucket) >= _rate_limit:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "type": "about:blank",
+                        "title": "Too Many Requests",
+                        "status": 429,
+                        "detail": "Rate limit exceeded",
+                    },
+                    headers={"Retry-After": "60", "X-Request-ID": request_id},
+                    media_type="application/problem+json",
+                )
+            bucket.append(now)
+
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        response.headers.setdefault("X-Request-ID", request_id)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.url.path.startswith("/v1/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+            _logger.info(
+                json.dumps(
+                    {
+                        "event": "http_request",
+                        "request_id": request_id,
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": response.status_code,
+                        "duration_ms": duration_ms,
+                    }
+                )
+            )
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def problem_http_handler(_, exc: HTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"type": "about:blank", "title": "Request failed", "status": exc.status_code,
+                     "detail": exc.detail},
+            media_type="application/problem+json",
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def problem_validation_handler(_, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"type": "about:blank", "title": "Invalid request", "status": 422,
+                     "detail": str(exc.errors())},
+            media_type="application/problem+json",
+        )
+
+    # --- static serving ---
+    frontend_dir = Path(frontend_dir)
+    index_path = frontend_dir / "index.html"
+    if index_path.exists():
+        @app.get("/", response_class=HTMLResponse)
+        def console() -> HTMLResponse:
+            return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+        assets_dir = frontend_dir
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+    else:
+        @app.get("/", response_class=HTMLResponse)
+        def console() -> HTMLResponse:
+            return HTMLResponse(
+                "<html><body><h2>Frontend not found</h2>"
+                "<p>Build or extract the <code>frontend/</code> directory at the project root.</p>"
+                "<a href='/docs'>API Docs</a></body></html>"
+            )
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "service": "kyc-compliance-assistant",
+            "mode": "live-llm" if is_live_reader(active_reader) else "offline-scripted",
+            "ocr": "tesseract" if ocr_available() else "unavailable",
+        }
+
+    @app.get("/ready")
+    def ready() -> Response:
+        try:
+            repo.list_cases()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "ready",
+                    "service": "kyc-compliance-assistant",
+                    "cases_loaded": len(cases_by_id),
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "service": "kyc-compliance-assistant",
+                    "detail": type(exc).__name__,
+                },
+            )
+
+    # --- samples (seeded + custom) ---
+    @app.get("/v1/samples")
+    def list_samples(_: Actor = Depends(get_actor)) -> list[dict]:
+        items = [
+            {"case_id": c["case_id"], "applicant_type": c["applicant_type"],
+             "expected_route": c["expected_route"], "is_custom": False}
+            for c in source_cases
+        ]
+        try:
+            for sample in custom_repo.list_samples():
+                items.append({
+                    "case_id": sample["case_id"],
+                    "applicant_type": sample.get("applicant_type", "individual"),
+                    "expected_route": sample.get("expected_route"),
+                    "is_custom": True,
+                })
+        except Exception:
+            pass
+        return items
+
+    @app.post("/v1/samples/generate")
+    def generate_samples(body: GenerateRequest | None = None, actor: Actor = Depends(get_actor)) -> dict:
+        """Regenerate the seeded 60-case benchmark pack deterministically and reload in-memory cases."""
+        if actor.role != "maker":
+            raise HTTPException(status_code=403, detail="Only a maker can regenerate the seeded sample pack")
+        seed = body.seed if body is not None else 42
+        generate_dataset(data_root, seed=seed)
+        fresh = json.loads((data_root / "cases.json").read_text(encoding="utf-8"))
+        source_cases.clear()
+        source_cases.extend(fresh)
+        cases_by_id.clear()
+        cases_by_id.update({case["case_id"]: case for case in fresh})
+        route_counts: dict[str, int] = {}
+        for case in fresh:
+            route = case.get("expected_route", "UNKNOWN")
+            route_counts[route] = route_counts.get(route, 0) + 1
+        return {
+            "seed": seed,
+            "total_cases": len(fresh),
+            "route_counts": route_counts,
+            "auto_cleared": route_counts.get("AUTO_CLEARED", 0),
+        }
+
+    @app.get("/v1/custom-samples")
+    def list_custom_samples(_: Actor = Depends(get_actor)) -> list[dict]:
+        try:
+            return custom_repo.list_samples()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/v1/custom-samples")
+    def create_custom_sample(body: CustomSampleCreate, actor: Actor = Depends(get_actor)):
+        if actor.role != "maker":
+            raise HTTPException(status_code=403, detail="Only a maker can create custom samples")
+        spec = body.spec
+        case_id = body.case_id or spec.case_id
+        existing = {s["case_id"] for s in custom_repo.list_samples()}
+        case_id = _generate_case_id(existing, case_id)
+        spec.case_id = case_id
+
+        rendered = build_custom_kyc_case(spec, case_id=case_id, data_root=data_root)
+        now = _iso_now()
+        payload = {
+            "case_id": case_id,
+            "spec": spec.model_dump(mode="json"),
+            "rendered": rendered,
+            "created_at": now,
+            "updated_at": now,
+            "is_custom": True,
+        }
+        custom_repo.save_sample(payload)
+        return payload
+
+    @app.get("/v1/custom-samples/{case_id}")
+    def get_custom_sample(case_id: str, _: Actor = Depends(get_actor)):
+        sample = custom_repo.get_sample(case_id)
+        if sample is None:
+            raise HTTPException(status_code=404, detail="Unknown custom sample")
+        return sample
+
+    @app.put("/v1/custom-samples/{case_id}")
+    def update_custom_sample(case_id: str, body: CustomSampleUpdate, actor: Actor = Depends(get_actor)):
+        if actor.role != "maker":
+            raise HTTPException(status_code=403, detail="Only a maker can edit custom samples")
+        existing = custom_repo.get_sample(case_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Unknown custom sample")
+        if existing.get("submitted"):
+            raise HTTPException(status_code=409, detail="Cannot edit a sample that has been submitted for review")
+
+        spec = body.spec
+        spec.case_id = case_id
+        rendered = build_custom_kyc_case(spec, case_id=case_id, data_root=data_root)
+        now = _iso_now()
+        payload = {
+            "case_id": case_id,
+            "spec": spec.model_dump(mode="json"),
+            "rendered": rendered,
+            "created_at": existing.get("created_at", now),
+            "updated_at": now,
+            "is_custom": True,
+            "submitted": existing.get("submitted", False),
+        }
+        custom_repo.save_sample(payload)
+        return payload
+
+    @app.delete("/v1/custom-samples/{case_id}")
+    def delete_custom_sample(case_id: str, actor: Actor = Depends(get_actor)):
+        if actor.role != "maker":
+            raise HTTPException(status_code=403, detail="Only a maker can delete custom samples")
+        existing = custom_repo.get_sample(case_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Unknown custom sample")
+        if existing.get("submitted"):
+            raise HTTPException(status_code=409, detail="Cannot delete a sample that has been submitted for review")
+        removed = custom_repo.delete_sample(case_id)
+        if removed:
+            import shutil
+            custom_dir = data_root / "custom" / case_id
+            if custom_dir.is_dir():
+                shutil.rmtree(custom_dir, ignore_errors=True)
+        return {"deleted": removed}
+
+    # --- cases (seeded + custom submission) ---
+    @app.get("/v1/cases")
+    def list_cases(_: Actor = Depends(get_actor)) -> list[dict]:
+        return repo.list_cases()
+
+    @app.post("/v1/cases")
+    def submit_case(body: CaseSubmission, actor: Actor = Depends(get_actor)) -> Response:
+        if actor.role != "maker":
+            raise HTTPException(status_code=403, detail="Only a maker can submit a case")
+        source = cases_by_id.get(body.case_id)
+        custom = None
+        if source is None:
+            custom = custom_repo.get_sample(body.case_id)
+            if custom is None:
+                raise HTTPException(status_code=404, detail="Unknown synthetic case")
+            source = custom["rendered"]
+        existing = repo.get_case(body.case_id)
+        if existing:
+            payload = existing
+        else:
+            document_review = inspect_case_documents(source, data_root, reader=active_reader)
+            verification_case, grounded = build_case_from_extractions(source, document_review)
+            checks, route = evaluate_case(verification_case, quote_grounding_ok=grounded)
+            payload = {
+                "case_id": body.case_id, "applicant_type": source["applicant_type"],
+                "route": route.value, "status": "PENDING_REVIEW" if route != CaseRoute.AUTO_CLEARED else "AUTO_CLEARED",
+                "version": 1, "reference_date": source["reference_date"],
+                "flaws": source["flaws"], "checks": [c.model_dump(mode="json") for c in checks],
+                "summary": rag.draft_case_summary(checks).model_dump(mode="json"),
+                "documents": [
+                    {
+                        "filename": item["metadata"]["filename"],
+                        "doc_type": item["metadata"]["declared_type"] or item["metadata"]["routed_type"],
+                        "sha256": item["metadata"]["sha256"],
+                        "has_text_layer": item["metadata"]["has_text_layer"],
+                        "text_source": item["metadata"]["text_source"],
+                        "ocr_applied": item["metadata"]["ocr_applied"],
+                        "ocr_engine": item["metadata"]["ocr_engine"],
+                        "ocr_confidence": item["metadata"]["ocr_confidence"],
+                    }
+                    for item in document_review
+                ],
+                "document_review": document_review,
+                "is_custom": custom is not None,
+            }
+            repo.save_case(
+                payload, event=(actor.actor_id, "case_submitted", {"route": payload["route"], "is_custom": bool(custom)})
+            )
+            if custom:
+                custom_repo.save_sample({**custom, "submitted": True, "updated_at": _iso_now()})
+        if existing:
+            repo.append_event(body.case_id, actor.actor_id, "case_submitted", {"route": payload["route"]})
+        return Response(
+            content=json.dumps(payload), media_type="application/json",
+            headers={"ETag": f'"{payload["version"]}"'},
+        )
+
+    @app.get("/v1/review-queue")
+    def review_queue(_: Actor = Depends(get_actor)) -> list[dict]:
+        return [c for c in repo.list_cases() if c["status"] in {"PENDING_REVIEW", "REQUESTED_INFO"}]
+
+    @app.get("/v1/cases/{case_id}")
+    def get_case(case_id: str, _: Actor = Depends(get_actor)) -> Response:
+        payload = repo.get_case(case_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        return Response(
+            content=json.dumps(payload), media_type="application/json",
+            headers={"ETag": f'"{payload["version"]}"'},
+        )
+
+    @app.post("/v1/cases/{case_id}/decision")
+    def decide(
+        case_id: str, body: DecisionRequest, if_match: str | None = Header(default=None),
+        actor: Actor = Depends(get_actor),
+    ) -> Response:
+        if actor.role != "checker":
+            raise HTTPException(status_code=403, detail="Only a checker can record a decision")
+        if not if_match:
+            raise HTTPException(status_code=412, detail="If-Match with the current ETag is required")
+        current = repo.get_case(case_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        try:
+            expected_version = int(if_match.strip('"'))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Malformed If-Match version") from exc
+        if expected_version != current["version"]:
+            raise HTTPException(status_code=412, detail="Case version changed")
+        if current["status"] not in {"PENDING_REVIEW", "REQUESTED_INFO"}:
+            raise HTTPException(status_code=409, detail="Case is not awaiting a checker decision")
+        updated = dict(current)
+        updated["version"] += 1
+        updated["status"] = {"approve": "APPROVED", "reject": "REJECTED",
+                             "request_info": "REQUESTED_INFO"}[body.outcome]
+        updated["decision"] = {"actor": actor.actor_id, "outcome": body.outcome, "note": _redact(body.note)}
+        try:
+            repo.save_case(
+                updated, expected_version=expected_version,
+                event=(actor.actor_id, "decision_recorded", {
+                    "outcome": body.outcome, "note": _redact(body.note),
+                    "from_version": expected_version,
+                }),
+            )
+        except VersionConflictError as exc:
+            raise HTTPException(status_code=412, detail=str(exc)) from exc
+        return Response(
+            content=json.dumps(updated), media_type="application/json",
+            headers={"ETag": f'"{updated["version"]}"'},
+        )
+
+    @app.post("/v1/cases/{case_id}/questions")
+    def ask_policy(case_id: str, body: QuestionRequest, _: Actor = Depends(get_actor)) -> dict:
+        if repo.get_case(case_id) is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        return rag.answer(body.question).model_dump(mode="json")
+
+    @app.get("/v1/cases/{case_id}/audit")
+    def audit(case_id: str, _: Actor = Depends(get_actor)) -> list[dict]:
+        if repo.get_case(case_id) is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        return repo.list_events(case_id)
+
+    @app.get("/v1/custom-sample-options")
+    def custom_sample_options(_: Actor = Depends(get_actor)) -> dict:
+        return {
+            "scenarios": [
+                {"id": key, "label": meta["label"], "corporate": meta["corporate"], "route": meta["route"]}
+                for key, meta in SCENARIOS.items()
+            ],
+            "corporate_scenarios": sorted(CORPORATE_SCENARIOS),
+            "applicant_types": ["individual", "corporate"],
+            "default_spec": KycSampleInput().model_dump(mode="json"),
+        }
+
+    return app
