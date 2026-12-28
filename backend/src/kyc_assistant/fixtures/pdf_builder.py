@@ -37,12 +37,12 @@ def render_specimen_pdf(
         img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
         if blur_and_rotate:
             img = img.filter(ImageFilter.GaussianBlur(radius=2.2)).rotate(4.0, expand=True, fillcolor="white")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        raw_rgb = img.tobytes()
+        img_pix = fitz.Pixmap(fitz.csRGB, img.width, img.height, raw_rgb, False)
         doc.close()
         img_doc = fitz.open()
         img_page = img_doc.new_page(width=595, height=842)
-        img_page.insert_image(fitz.Rect(0, 0, 595, 842), stream=buf.getvalue())
+        img_page.insert_image(fitz.Rect(0, 0, 595, 842), pixmap=img_pix, overlay=True)
         _save_deterministic_pdf(img_doc, output_path, title)
     else:
         _save_deterministic_pdf(doc, output_path, title)
