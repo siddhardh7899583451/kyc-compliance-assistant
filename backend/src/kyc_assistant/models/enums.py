@@ -30,6 +30,18 @@ class GroundingMode(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class UncertaintyFlag(StrEnum):
+    """Deterministic field-level uncertainty flags (never model-emitted)."""
+
+    OCR_FUZZY_GROUNDING = "ocr_fuzzy_grounding"
+    LOW_OCR_CONFIDENCE = "low_ocr_confidence"
+    OCR_CONFIDENCE_UNAVAILABLE = "ocr_confidence_unavailable"
+    LOW_FIELD_CONFIDENCE = "low_field_confidence"
+    QUOTE_NOT_FOUND = "quote_not_found"
+    VALUE_NOT_IN_QUOTE = "value_not_in_quote"
+    MISSING_VALUE = "missing_value"
+
+
 class CaseRoute(StrEnum):
     AUTO_CLEARED = "AUTO_CLEARED"
     REVIEW_QUEUE = "REVIEW_QUEUE"

@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from kyc_assistant.models.enums import (
     ApplicantType,
@@ -16,6 +16,17 @@ from kyc_assistant.models.enums import (
 )
 
 
+class EvidenceRef(BaseModel):
+    """Structured pointer to the input value or document behind a check outcome."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ref: str
+    field: str | None = None
+    value: str | None = None
+    quote: str | None = None
+
+
 class CheckResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -23,6 +34,8 @@ class CheckResult(BaseModel):
     status: CheckStatus
     hard_fail: bool = False
     evidence: dict[str, Any] = Field(default_factory=dict)
+    evidence_refs: tuple[EvidenceRef, ...] = ()
+    rule_id: str = ""
     clause_id: str | None = None
     message: str = ""
     rule_version: str = "kyc-rules-1.0.0"
@@ -80,6 +93,9 @@ class DocumentMeta(BaseModel):
     ocr_applied: bool = False
     ocr_engine: str | None = None
     ocr_confidence: float | None = None
+    page_count: int = 0
+    intake_warnings: tuple[str, ...] = ()
+    suspicious_keywords: tuple[str, ...] = ()
 
 
 class CaseLabel(BaseModel):
@@ -120,6 +136,25 @@ class DecisionRecord(BaseModel):
     note: str
     case_version: int
     created_at: datetime
+
+
+class AuditMetadata(BaseModel):
+    """Immutable version metadata attached to every audit event."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rules_version: str = Field(min_length=1)
+    prompt_version: str = Field(default="unversioned", min_length=1)
+    model_version: str = Field(default="unversioned", min_length=1)
+    ocr_engine: str = Field(default="none", min_length=1)
+
+    @field_validator("rules_version", "prompt_version", "model_version", "ocr_engine")
+    @classmethod
+    def _non_blank_version(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("audit metadata version fields must not be blank")
+        return cleaned
 
 
 class AuditEvent(BaseModel):

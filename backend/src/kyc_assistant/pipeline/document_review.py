@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 from typing import Any
 
+from kyc_assistant.config.thresholds import DEFAULT_THRESHOLDS, PolicyThresholds
 from kyc_assistant.llm.reader import ScriptedReader
+from kyc_assistant.models.case import AuditMetadata
 from kyc_assistant.models.enums import DocType
 from kyc_assistant.pipeline.grounding import ground_field
 from kyc_assistant.pipeline.intake import inspect_pdf
@@ -24,12 +26,57 @@ def is_live_reader(reader: Any) -> bool:
     return type(reader).__name__ == "LiteLLMReader"
 
 
+def build_audit_metadata(
+    document_review: list[dict[str, Any]],
+    *,
+    thresholds: PolicyThresholds = DEFAULT_THRESHOLDS,
+) -> AuditMetadata:
+    """Derive deterministic version metadata from reader/OCR provenance."""
+    prompt_versions = sorted({
+        str(item["extraction"]["prompt_version"]).strip()
+        for item in document_review
+        if item.get("extraction", {}).get("prompt_version")
+    })
+    model_versions = sorted({
+        str(item["extraction"]["model_id"]).strip()
+        for item in document_review
+        if item.get("extraction", {}).get("model_id")
+    })
+    ocr_engines = sorted({
+        str(item["metadata"]["ocr_engine"]).strip()
+        for item in document_review
+        if item.get("metadata", {}).get("ocr_engine")
+    })
+    return AuditMetadata(
+        rules_version=thresholds.rule_version,
+        prompt_version=", ".join(prompt_versions) or "unversioned",
+        model_version=", ".join(model_versions) or "scripted",
+        ocr_engine=", ".join(ocr_engines) or "none",
+    )
+
+
+def resolve_audit_metadata(
+    case: dict[str, Any],
+    *,
+    thresholds: PolicyThresholds = DEFAULT_THRESHOLDS,
+) -> AuditMetadata:
+    """Return stored metadata for a case, or deterministically recompute it for legacy rows."""
+    stored = case.get("audit_metadata")
+    if isinstance(stored, dict):
+        try:
+            return AuditMetadata.model_validate(stored)
+        except ValueError:
+            pass
+    return build_audit_metadata(case.get("document_review") or [], thresholds=thresholds)
+
+
 def inspect_case_documents(
     case: dict[str, Any],
     data_dir: Path | str,
     *,
     reader: Any | None = None,
     enable_ocr: bool | None = None,
+    thresholds: PolicyThresholds = DEFAULT_THRESHOLDS,
 ) -> list[dict[str, Any]]:
     root = Path(data_dir)
     active_reader = reader if reader is not None else resolve_reader()
@@ -38,10 +85,19 @@ def inspect_case_documents(
     for document in case["documents"]:
         path = root / document["path"]
         declared = DocType(document["doc_type"])
-        meta, text = inspect_pdf(path, declared_type=declared, enable_ocr=enable_ocr)
+        meta, text = inspect_pdf(
+            path, declared_type=declared, enable_ocr=enable_ocr, thresholds=thresholds
+        )
         extraction = active_reader.read(meta.doc_id, meta.routed_type, text)
         grounded = [
-            ground_field(name, field, text, has_text_layer=meta.has_text_layer).model_dump(mode="json")
+            ground_field(
+                name,
+                field,
+                text,
+                has_text_layer=meta.has_text_layer,
+                ocr_confidence=meta.ocr_confidence,
+                thresholds=thresholds,
+            ).model_dump(mode="json")
             for name, field in extraction.fields.items()
         ]
         results.append({
@@ -86,12 +142,30 @@ def build_case_from_extractions(
     )
     if mislabeled_seen:
         extracted_fields["mislabeled_document"] = True
+    intake_warnings = tuple(dict.fromkeys(
+        warning
+        for item in document_review
+        for warning in item["metadata"].get("intake_warnings", [])
+    ))
+    if intake_warnings:
+        extracted_fields["intake_warnings"] = list(intake_warnings)
+        grounded = False
+    field_uncertainty_flags = tuple(dict.fromkeys(
+        flag
+        for item in document_review
+        for entry in item.get("grounded_fields", [])
+        for flag in entry.get("uncertainty_flags", [])
+    ))
+    if field_uncertainty_flags:
+        extracted_fields["field_uncertainty_flags"] = list(field_uncertainty_flags)
+        grounded = False
 
     for item in document_review:
         metadata = item["metadata"]
         doc_type = DocType(metadata["declared_type"])
         if (not metadata["has_text_layer"] or metadata["routed_type"] != metadata["declared_type"]
-                or item["extraction"]["extraction_unknown"] or item["duplicate"]):
+                or item["extraction"]["extraction_unknown"] or item["duplicate"]
+                or metadata.get("intake_warnings")):
             grounded = False
         valid = {
             entry["field_name"]: entry

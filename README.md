@@ -2,7 +2,7 @@
 
 > **One-liner:** A maker-checker KYC case workspace where a bounded reader returns document values with verbatim quotes, deterministic Python checks the grounded values, policy retrieval cites synthetic rules, and a human checker records review decisions.
 
-**Stage:** Offline build complete (37/37 tests, offline gate PASS) + separate Tesseract OCR benchmark + live-LLM evaluation via local LiteLLM model (**gate PASS** in `docs/eval-results/live.md`). Docker/Postgres integration remains optional.
+**Stage:** Offline build complete (52/52 tests, offline gate PASS) + separate Tesseract OCR benchmark + live-LLM evaluation via local LiteLLM model (**gate PASS** in `docs/eval-results/live.md`). Docker/Postgres integration remains optional.
 **Resume source:** "Intelligent KYC & Compliance Document Assistant (GenAI + RAG) | Banking | Production" (page 2 of resume).
 **Purpose of this folder:** Turn that resume project into a buildable, explainable, interview-proof portfolio project using synthetic data — with the buzzword stacking removed.
 
@@ -52,7 +52,14 @@ $env:OPENAI_API_BASE = "http://127.0.0.1:1234/v1"; $env:OPENAI_API_KEY = "lm-stu
 python -m kyc_assistant.eval.cli --mode live --model openai/qwen2.5-3b-instruct --markdown docs/eval-results/live.md --gate
 ```
 
-Environment switches (see [`.env.example`](.env.example)): `KYC_READER=live` + `KYC_LLM_MODEL` switches the review API to the LiteLLM reader (default `scripted`), `KYC_OCR_ENABLED=1` (default) runs Tesseract on image-only PDFs when the binary is available, `KYC_LLM_API_BASE` / `KYC_LLM_TIMEOUT_S` tune the live reader. OCR text is assistive only and never lets an image-only document auto-clear. For production-style runs, set `APP_ENV=production` with distinct non-default `KYC_MAKER_TOKEN` / `KYC_CHECKER_TOKEN` values (startup fails closed otherwise), optionally set `KYC_RATE_LIMIT_PER_MIN` to enable per-IP rate limiting on `/v1/` routes, and use `/health` (liveness) and `/ready` (DB + specimen readiness).
+Environment switches (see [`.env.example`](.env.example)): `KYC_READER=live` + `KYC_LLM_MODEL` switches the review API to the LiteLLM reader (default `scripted`), `KYC_OCR_ENABLED=1` (default) runs Tesseract on image-only PDFs when the binary is available, `KYC_LLM_API_BASE` / `KYC_LLM_TIMEOUT_S` tune the live reader, and `KYC_MAX_DOCUMENT_PAGES` (or `MAX_DOCUMENT_PAGES`, default 50) caps PDF page count. OCR text is assistive only and never lets an image-only document auto-clear. For production-style runs, set `APP_ENV=production` with distinct non-default `KYC_MAKER_TOKEN` / `KYC_CHECKER_TOKEN` values (startup fails closed otherwise), optionally set `KYC_RATE_LIMIT_PER_MIN` to enable per-IP rate limiting on `/v1/` routes, and use `/health` (liveness) and `/ready` (DB + specimen readiness).
+
+### Phase 2 hardening (intake, uncertainty, audit metadata, explainable identity)
+
+- **Safe PDF intake:** `inspect_pdf()` rejects empty files, non-PDF magic bytes, files over the byte limit, and PDFs over the configurable page cap. It scans for `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/EmbeddedFile` and surfaces matches as `DocumentMeta.suspicious_keywords` plus `intake_warnings`; the document is retained, `document_intake_safe` (`KYC-SEC-001`) fails, and the case routes to `REVIEW_QUEUE`. All 270 seeded specimen PDFs produce zero warnings/active-content matches.
+- **Deterministic confidence and uncertainty:** `GroundedField` exposes `confidence`, `uncertainty_flags`, and human-readable `uncertainty_reasons` computed after grounding (never emitted by the model). Flags cover `ocr_fuzzy_grounding`, `low_ocr_confidence`, `ocr_confidence_unavailable`, `low_field_confidence`, `quote_not_found`, `value_not_in_quote`, and `missing_value`. Thresholds `field_confidence_threshold` (default 0.80) and `ocr_min_confidence` (default 75.0) live in `PolicyThresholds`; any flagged field fails `field_confidence_sufficient` (`KYC-EXT-002`) and routes to human review, while seeded text-layer fields remain confidence 1.0 with no flags.
+- **Immutable audit version metadata:** every append-only audit event payload includes `audit_metadata` with `rules_version`, `prompt_version`, `model_version`, and `ocr_engine` (derived deterministically from the reader/OCR provenance; scripted defaults are `unversioned` / `scripted` / `none`). `AuditMetadata` is frozen, rejects unknown or blank fields, and is stamped by `SQLiteRepository` on save/append; decision requests cannot override it (`extra="forbid"`), and SQLite triggers reject `UPDATE`/`DELETE` on audit rows. The existing SQLite schema and API shape remain unchanged (additive JSON fields only).
+- **Explainable identity checks:** `compare_names()` classifies `exact`, `formatting_only` (case/accent/punctuation/token-order differences such as `MUSTERMANN, ERIKA`), `fuzzy_match` (minor typo/transliteration above the configurable `name_match_threshold`, default 0.85), `mismatch`, and `missing`. Every `CheckResult` carries a stable `rule_id` (for example `KYC-NAME-001`) and structured `evidence_refs`; name check evidence records similarity, threshold, normalized values, and classification.
 
 The FastAPI review desk serves at `http://127.0.0.1:8001/` (zero-build frontend from `frontend/`). API docs at `/docs`. Default maker/checker tokens are `dev-maker-token` / `dev-checker-token`. A **Fake Data Studio** tab lets you create/edit/delete custom synthetic SPECIMEN cases (excluded from the frozen 60-case benchmark).
 
@@ -62,7 +69,7 @@ The FastAPI review desk serves at `http://127.0.0.1:8001/` (zero-build frontend 
 kyc-compliance-assistant/
   backend/
     src/kyc_assistant/     # FastAPI, pipeline, fixtures, custom sample builder, eval
-    tests/                 # 37 pytest checks (original + custom-sample API/UI + OCR/live-eval + hybrid RAG + prod API guards)
+    tests/                 # 52 pytest checks (original + custom-sample API/UI + OCR/live-eval + hybrid RAG + prod API guards + Phase 2 hardening)
     pyproject.toml
     requirements.txt
   frontend/

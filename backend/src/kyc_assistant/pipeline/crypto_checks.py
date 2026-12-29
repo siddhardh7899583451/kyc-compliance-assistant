@@ -2,14 +2,20 @@
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from difflib import SequenceMatcher
 
 IBAN_LENGTHS: dict[str, int] = {
     "DE": 22, "GB": 22, "FR": 27, "NL": 18, "ES": 24, "IT": 27, "BE": 16, "CH": 21,
 }
 _BIC_RE = re.compile(r"^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?$")
 _WEIGHTS = (7, 3, 1)
+_TRANSLITERATION = str.maketrans({
+    "ß": "ss", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE",
+    "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "þ": "th", "Þ": "TH",
+})
 
 
 def mrz_char_value(ch: str) -> int:
@@ -136,11 +142,53 @@ def is_valid_bic(bic: str | None) -> bool:
 
 def normalize_name(name: str) -> str:
     """Normalize accents, case, punctuation, and token order (handles 'LAST, FIRST')."""
-    text = unicodedata.normalize("NFKD", name)
+    text = unicodedata.normalize("NFKD", name.translate(_TRANSLITERATION))
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = re.sub(r"[^A-Za-z0-9\s]", " ", text)
     tokens = sorted(t.upper() for t in text.split() if t)
     return " ".join(tokens)
+
+
+@dataclass(frozen=True)
+class NameComparison:
+    """Deterministic explanation of a cross-document name comparison."""
+
+    matched: bool
+    exact_raw_match: bool
+    normalized_match: bool
+    similarity: float
+    classification: str  # exact | formatting_only | fuzzy_match | mismatch | missing
+    threshold: float
+    normalized_a: str
+    normalized_b: str
+
+
+def compare_names(name_a: str | None, name_b: str | None, *, threshold: float = 0.85) -> NameComparison:
+    """Compare names, distinguishing formatting/token-order from genuine differences.
+
+    ``exact``: identical raw strings; ``formatting_only``: equal after accent,
+    punctuation, case, and token-order normalization; ``fuzzy_match``: minor
+    typo/transliteration above the configured similarity threshold; ``mismatch``:
+    below threshold or missing a name.
+    """
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("name match threshold must be between 0.0 and 1.0")
+    if not name_a or not name_b:
+        return NameComparison(False, False, False, 0.0, "missing", threshold, "", "")
+    normalized_a = normalize_name(name_a)
+    normalized_b = normalize_name(name_b)
+    if normalized_a and normalized_a == normalized_b:
+        exact_raw = name_a == name_b
+        return NameComparison(
+            True, exact_raw, True, 1.0, "exact" if exact_raw else "formatting_only",
+            threshold, normalized_a, normalized_b,
+        )
+    similarity = round(SequenceMatcher(None, normalized_a, normalized_b).ratio(), 4)
+    matched = bool(normalized_a and normalized_b and similarity >= threshold)
+    return NameComparison(
+        matched, False, False, similarity, "fuzzy_match" if matched else "mismatch",
+        threshold, normalized_a, normalized_b,
+    )
 
 
 def has_non_latin_letters(name: str) -> bool:

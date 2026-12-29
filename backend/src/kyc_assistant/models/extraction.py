@@ -1,4 +1,8 @@
-"""Strict LLM reader schema: {value, quote} ONLY (no verified/risk/confidence fields)."""
+"""Strict LLM reader schema: {value, quote} ONLY (no verified/risk/confidence fields).
+
+Confidence and uncertainty flags are computed deterministically after grounding;
+they are never accepted from the reader/model.
+"""
 
 from pydantic import BaseModel, ConfigDict
 
@@ -26,6 +30,9 @@ class GroundedField(BaseModel):
     quote_found: bool
     value_matches_quote: bool
     grounding_mode: GroundingMode
+    confidence: float = 1.0
+    uncertainty_flags: tuple[str, ...] = ()
+    uncertainty_reasons: tuple[str, ...] = ()
 
 
 class DocumentExtraction(BaseModel):

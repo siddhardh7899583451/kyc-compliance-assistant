@@ -19,9 +19,11 @@ from kyc_assistant.models.enums import CaseRoute
 from kyc_assistant.paths import DATA_DIR, FRONTEND_DIR
 from kyc_assistant.pipeline.case_engine import evaluate_case
 from kyc_assistant.pipeline.document_review import (
+    build_audit_metadata,
     build_case_from_extractions,
     inspect_case_documents,
     is_live_reader,
+    resolve_audit_metadata,
     resolve_reader,
 )
 from kyc_assistant.pipeline.ocr import ocr_available
@@ -417,6 +419,7 @@ def create_app(
             document_review = inspect_case_documents(source, data_root, reader=active_reader)
             verification_case, grounded = build_case_from_extractions(source, document_review)
             checks, route = evaluate_case(verification_case, quote_grounding_ok=grounded)
+            audit_metadata = build_audit_metadata(document_review)
             payload = {
                 "case_id": body.case_id, "applicant_type": source["applicant_type"],
                 "route": route.value, "status": "PENDING_REVIEW" if route != CaseRoute.AUTO_CLEARED else "AUTO_CLEARED",
@@ -433,19 +436,28 @@ def create_app(
                         "ocr_applied": item["metadata"]["ocr_applied"],
                         "ocr_engine": item["metadata"]["ocr_engine"],
                         "ocr_confidence": item["metadata"]["ocr_confidence"],
+                        "page_count": item["metadata"]["page_count"],
+                        "intake_warnings": item["metadata"]["intake_warnings"],
+                        "suspicious_keywords": item["metadata"]["suspicious_keywords"],
                     }
                     for item in document_review
                 ],
                 "document_review": document_review,
+                "audit_metadata": audit_metadata.model_dump(mode="json"),
                 "is_custom": custom is not None,
             }
             repo.save_case(
-                payload, event=(actor.actor_id, "case_submitted", {"route": payload["route"], "is_custom": bool(custom)})
+                payload,
+                event=(actor.actor_id, "case_submitted", {"route": payload["route"], "is_custom": bool(custom)}),
+                audit_metadata=audit_metadata,
             )
             if custom:
                 custom_repo.save_sample({**custom, "submitted": True, "updated_at": _iso_now()})
         if existing:
-            repo.append_event(body.case_id, actor.actor_id, "case_submitted", {"route": payload["route"]})
+            repo.append_event(
+                body.case_id, actor.actor_id, "case_submitted", {"route": payload["route"]},
+                audit_metadata=resolve_audit_metadata(payload),
+            )
         return Response(
             content=json.dumps(payload), media_type="application/json",
             headers={"ETag": f'"{payload["version"]}"'},
@@ -490,6 +502,8 @@ def create_app(
         updated["status"] = {"approve": "APPROVED", "reject": "REJECTED",
                              "request_info": "REQUESTED_INFO"}[body.outcome]
         updated["decision"] = {"actor": actor.actor_id, "outcome": body.outcome, "note": _redact(body.note)}
+        audit_metadata = resolve_audit_metadata(current)
+        updated["audit_metadata"] = audit_metadata.model_dump(mode="json")
         try:
             repo.save_case(
                 updated, expected_version=expected_version,
@@ -497,6 +511,7 @@ def create_app(
                     "outcome": body.outcome, "note": _redact(body.note),
                     "from_version": expected_version,
                 }),
+                audit_metadata=audit_metadata,
             )
         except VersionConflictError as exc:
             raise HTTPException(status_code=412, detail=str(exc)) from exc

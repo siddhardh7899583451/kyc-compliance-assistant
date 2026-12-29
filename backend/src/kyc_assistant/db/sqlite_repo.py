@@ -7,9 +7,31 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from kyc_assistant.config.thresholds import DEFAULT_THRESHOLDS
+from kyc_assistant.models.case import AuditMetadata
+
 
 class VersionConflictError(RuntimeError):
     pass
+
+
+def _prepare_event_payload(
+    payload: dict[str, Any],
+    metadata: AuditMetadata | dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Stamp every audit event with validated, immutable version metadata."""
+    clean = dict(payload)
+    existing = clean.pop("audit_metadata", None)
+    if metadata is None:
+        meta = (
+            AuditMetadata.model_validate(existing)
+            if existing is not None
+            else AuditMetadata(rules_version=DEFAULT_THRESHOLDS.rule_version)
+        )
+    else:
+        meta = metadata if isinstance(metadata, AuditMetadata) else AuditMetadata.model_validate(metadata)
+    clean["audit_metadata"] = meta.model_dump(mode="json")
+    return clean
 
 
 class SQLiteRepository:
@@ -64,8 +86,17 @@ class SQLiteRepository:
         *,
         expected_version: int | None = None,
         event: tuple[str, str, dict[str, Any]] | None = None,
+        audit_metadata: AuditMetadata | dict[str, Any] | None = None,
     ) -> None:
         payload = json.dumps(case, sort_keys=True)
+        prepared_event: tuple[str, str, str] | None = None
+        if event is not None:
+            actor, action, event_payload = event
+            prepared_event = (
+                actor,
+                action,
+                json.dumps(_prepare_event_payload(event_payload, audit_metadata), sort_keys=True),
+            )
         with self._lock, closing(sqlite3.connect(self.path, timeout=10)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
@@ -90,19 +121,28 @@ class SQLiteRepository:
                 if cursor.rowcount != 1:
                     conn.rollback()
                     raise VersionConflictError("Case version changed")
-            if event is not None:
-                actor, action, event_payload = event
+            if prepared_event is not None:
+                actor, action, event_json = prepared_event
                 conn.execute(
                     "INSERT INTO audit_events(case_id, actor, action, payload) VALUES(?,?,?,?)",
-                    (case["case_id"], actor, action, json.dumps(event_payload, sort_keys=True)),
+                    (case["case_id"], actor, action, event_json),
                 )
             conn.commit()
 
-    def append_event(self, case_id: str, actor: str, action: str, payload: dict[str, Any]) -> None:
+    def append_event(
+        self,
+        case_id: str,
+        actor: str,
+        action: str,
+        payload: dict[str, Any],
+        *,
+        audit_metadata: AuditMetadata | dict[str, Any] | None = None,
+    ) -> None:
+        prepared = _prepare_event_payload(payload, audit_metadata)
         with self._lock, closing(sqlite3.connect(self.path, timeout=10)) as conn:
             conn.execute(
                 "INSERT INTO audit_events(case_id, actor, action, payload) VALUES(?,?,?,?)",
-                (case_id, actor, action, json.dumps(payload, sort_keys=True)),
+                (case_id, actor, action, json.dumps(prepared, sort_keys=True)),
             )
             conn.commit()
 

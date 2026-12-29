@@ -2,11 +2,13 @@
 
 from kyc_assistant.models.case import (
     AuditEvent,
+    AuditMetadata,
     CaseLabel,
     CaseRecord,
     CheckResult,
     DecisionRecord,
     DocumentMeta,
+    EvidenceRef,
     GoldenQA,
     PolicyAnswer,
     PolicyCitation,
@@ -21,6 +23,7 @@ from kyc_assistant.models.enums import (
     DocType,
     GroundingMode,
     RiskTier,
+    UncertaintyFlag,
 )
 from kyc_assistant.models.extraction import (
     DocumentExtraction,
@@ -31,6 +34,7 @@ from kyc_assistant.models.extraction import (
 __all__ = [
     "ApplicantType",
     "AuditEvent",
+    "AuditMetadata",
     "CaseLabel",
     "CaseRecord",
     "CaseRoute",
@@ -42,6 +46,7 @@ __all__ = [
     "DocType",
     "DocumentExtraction",
     "DocumentMeta",
+    "EvidenceRef",
     "ExtractedField",
     "GroundingMode",
     "GoldenQA",
@@ -50,4 +55,5 @@ __all__ = [
     "PolicyCitation",
     "PolicyClause",
     "RiskTier",
+    "UncertaintyFlag",
 ]
