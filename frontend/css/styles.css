@@ -309,3 +309,7 @@ pre {
   .topbar { padding: 14px 16px; }
   .field-grid { grid-template-columns: 1fr; }
 }
+
+/* Phase 3 reviewer panels */
+.field-chip .pill { font-size: 10px; margin-left: 6px; }
+table td .pill.mono, table td .xs { font-size: 10.5px; }

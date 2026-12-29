@@ -2,7 +2,7 @@
 
 > **One-liner:** A maker-checker KYC case workspace where a bounded reader returns document values with verbatim quotes, deterministic Python checks the grounded values, policy retrieval cites synthetic rules, and a human checker records review decisions.
 
-**Stage:** Offline build complete (52/52 tests, offline gate PASS) + separate Tesseract OCR benchmark + live-LLM evaluation via local LiteLLM model (**gate PASS** in `docs/eval-results/live.md`). Docker/Postgres integration remains optional.
+**Stage:** Offline build complete (58/58 tests, offline gate PASS) + separate Tesseract OCR benchmark + live-LLM evaluation via local LiteLLM model (**gate PASS** in `docs/eval-results/live.md`). Docker/Postgres integration remains optional.
 **Resume source:** "Intelligent KYC & Compliance Document Assistant (GenAI + RAG) | Banking | Production" (page 2 of resume).
 **Purpose of this folder:** Turn that resume project into a buildable, explainable, interview-proof portfolio project using synthetic data — with the buzzword stacking removed.
 
@@ -63,6 +63,15 @@ Environment switches (see [`.env.example`](.env.example)): `KYC_READER=live` + `
 
 The FastAPI review desk serves at `http://127.0.0.1:8001/` (zero-build frontend from `frontend/`). API docs at `/docs`. Default maker/checker tokens are `dev-maker-token` / `dev-checker-token`. A **Fake Data Studio** tab lets you create/edit/delete custom synthetic SPECIMEN cases (excluded from the frozen 60-case benchmark).
 
+### Phase 3: tamper-evident audit chain and reviewer workspace panels
+
+- **Hash-chained audit verification:** every `audit_events` row now carries a deterministic SHA-256 `event_hash` over canonical JSON of `(case_id, action, actor, payload, created_at)` chained via `prev_hash` to the previous event of the same case. Additive nullable columns plus a safe migration check in `SQLiteRepository.__init__` keep existing SQLite files readable; the append-only `audit_no_update` / `audit_no_delete` triggers and the frozen `AuditMetadata` version stamping (`rules_version`, `prompt_version`, `model_version`, `ocr_engine`) are fully preserved. `GET /v1/cases/{case_id}/audit-verify` returns `{valid, checked, first_broken_seq, reason}` so reviewers can detect tampered payloads or re-linked chains. `list_events()` exposes `event_hash`/`prev_hash` on every event row.
+- **Reviewer Workspace UI (zero XSS):** all untrusted PDF text and extracted values are rendered with `esc()` / `textContent`-style escaping. The case detail renders:
+  - **Document Intake Warnings** badges whenever intake flags suspicious PDF constructs (`/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, `/EmbeddedFile`) or suspicious keywords.
+  - **Field Confidence & Uncertainty Flags** next to grounded extraction fields (confidence pill + `uncertainty_flags` such as `ocr_fuzzy_grounding`, `low_field_confidence`, `quote_not_found`).
+  - **Check Rule IDs & Evidence Refs** in the deterministic checks table, including `compare_names()` match class (`exact`, `formatting_only`, `fuzzy_match`, `mismatch`, `missing`) where name evidence is present.
+  - **Audit Chain Status** indicator (`Verified` / `Broken` / `Unavailable`) backed by `/audit-verify`.
+
 ### Project structure
 
 ```text
@@ -92,6 +101,9 @@ All custom data is synthetic, `SPECIMEN`-marked, scripted-mode only, and exclude
 | `PUT /v1/custom-samples/{case_id}` / `DELETE /v1/custom-samples/{case_id}` | maker | Edit/re-render or delete (409 once submitted to the review queue) |
 | `POST /v1/samples/generate` `{seed?: int}` | maker | Explicitly regenerate & reload the seeded 60-case pack (default seed 42) |
 | `GET /v1/cases` | any authenticated | List submitted cases (used by the queue UI) |
+| `GET /v1/cases/{case_id}` | any authenticated | Fetch submitted case payload (checks, documents, grounded fields, audit metadata) |
+| `GET /v1/cases/{case_id}/audit` | any authenticated | Append-only audit event list |
+| `GET /v1/cases/{case_id}/audit-verify` | any authenticated | Hash-chained audit verification report (`case_id`, `valid`, `checked`, `first_broken_seq`, `reason`) over the append-only `audit_events` SHA-256 chain; `AuditMetadata` version stamping preserved on every event |
 
 
 ## Verified offline evaluation

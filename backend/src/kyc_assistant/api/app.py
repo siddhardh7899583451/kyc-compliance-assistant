@@ -532,6 +532,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="Case not submitted")
         return repo.list_events(case_id)
 
+    @app.get("/v1/cases/{case_id}/audit-verify")
+    def audit_verify(case_id: str, _: Actor = Depends(get_actor)) -> dict:
+        if repo.get_case(case_id) is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        return {"case_id": case_id, **repo.verify_event_chain(case_id)}
+
     @app.get("/v1/custom-sample-options")
     def custom_sample_options(_: Actor = Depends(get_actor)) -> dict:
         return {

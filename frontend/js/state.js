@@ -15,6 +15,7 @@ export const state = {
   checkFilter: "ALL",
   lastQuestion: null,
   showRawAudit: false,
+  auditVerify: null,
 
   // studio
   customSamples: [],

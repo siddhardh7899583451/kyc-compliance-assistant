@@ -1,7 +1,7 @@
 /* UI rendering — workspace (samples, queue, case detail) */
 
 import { state, setRole } from "./state.js";
-import { api, esc, fmtLabel } from "./api.js";
+import { api, esc, fmtLabel, shortHash, fetchAuditVerify } from "./api.js";
 
 let toastTimer = null;
 export function toast(msg, type = "info") {
@@ -98,9 +98,16 @@ export async function submitSample(caseId) {
     state.selectedCase = res.data;
     state.etag = res.etag;
     state.lastQuestion = null;
+    state.auditVerify = null;
     await refreshCases();
     const auditRes = await api(`/v1/cases/${encodeURIComponent(caseId)}/audit`);
     state.audit = auditRes.data;
+    try {
+      const av = await fetchAuditVerify(caseId);
+      state.auditVerify = av.data;
+    } catch (_) {
+      state.auditVerify = null;
+    }
     renderDetail();
     toast(`Submitted ${caseId} → ${fmtLabel(res.data.route)}`, "success");
   } catch (err) {
@@ -119,6 +126,13 @@ export async function selectCase(caseId) {
     state.etag = caseRes.etag;
     state.audit = auditRes.data;
     state.lastQuestion = null;
+    state.auditVerify = null;
+    try {
+      const av = await fetchAuditVerify(caseId);
+      state.auditVerify = av.data;
+    } catch (_) {
+      state.auditVerify = null;
+    }
     renderQueue();
     renderDetail();
   } catch (err) {
@@ -144,6 +158,13 @@ export async function recordDecision(outcome) {
     await refreshCases();
     const auditRes = await api(`/v1/cases/${encodeURIComponent(state.selectedId)}/audit`);
     state.audit = auditRes.data;
+    state.auditVerify = null;
+    try {
+      const av = await fetchAuditVerify(state.selectedId);
+      state.auditVerify = av.data;
+    } catch (_) {
+      state.auditVerify = null;
+    }
     renderDetail();
     toast(`Decision saved: ${fmtLabel(res.data.status)} (v${res.data.version})`, "success");
   } catch (err) {
@@ -197,14 +218,20 @@ export function renderOverviewTab(c) {
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th style="width:220px">Check</th><th style="width:105px">Status</th><th>Details</th></tr></thead>
+        <thead><tr><th style="width:200px">Check</th><th style="width:95px">Status</th><th style="width:115px">Rule ID</th><th>Details</th><th style="width:170px">Evidence Refs</th></tr></thead>
         <tbody>
-          ${visible.length ? visible.map((ch) => `
+          ${visible.length ? visible.map((ch) => {
+            const refs = Array.isArray(ch.evidence_refs) ? ch.evidence_refs : [];
+            const nameClass = ch.evidence && typeof ch.evidence === "object" && ch.evidence.name_classification ? ch.evidence.name_classification : null;
+            return `
             <tr>
               <td class="mono"><strong>${esc(ch.code)}</strong></td>
               <td><span class="pill ${esc(ch.status)}">${esc(ch.status)}</span></td>
-              <td>${esc(ch.message)}</td>
-            </tr>`).join("") : `<tr><td colspan="3" class="muted">No checks match this filter.</td></tr>`}
+              <td class="xs mono">${esc(ch.rule_id || "—")}</td>
+              <td>${esc(ch.message)}${nameClass ? `<div class="xs" style="margin-top:3px">Name match: <span class="pill mono">${esc(nameClass)}</span></div>` : ""}</td>
+              <td class="xs mono">${refs.map((r) => esc(typeof r === "string" ? r : (r.ref || ""))).filter(Boolean).join(", ") || "—"}</td>
+            </tr>`;
+          }).join("") : `<tr><td colspan="5" class="muted">No checks match this filter.</td></tr>`}
         </tbody>
       </table>
     </div>
@@ -220,8 +247,13 @@ export function renderDocsTab(c) {
       ${docs.map((d, idx) => {
         const rev = reviews.find((r) => r.filename === d.filename) || reviews[idx] || null;
         const ext = rev?.extraction || null;
+        const grounded = rev?.grounded_fields || [];
+        const byName = {};
+        grounded.forEach((g) => { byName[g.field_name] = g; });
         const fields = ext?.fields || {};
         const fieldEntries = Object.entries(fields);
+        const warnings = Array.isArray(d.intake_warnings) ? d.intake_warnings : [];
+        const suspicious = Array.isArray(d.suspicious_keywords) ? d.suspicious_keywords : [];
         return `
           <div class="doc-card">
             <div class="doc-top">
@@ -233,14 +265,19 @@ export function renderDocsTab(c) {
                 <span class="pill brand">${esc(fmtLabel(d.doc_type))}</span>
                 <span class="pill ${d.has_text_layer ? "PASS" : "UNKNOWN"}">${d.has_text_layer ? "Text Layer" : "Image-Only / OCR"}</span>
                 ${ext?.extraction_unknown ? `<span class="pill UNKNOWN">Extraction Unknown</span>` : ""}
+                ${warnings.map((w) => `<span class="pill FAIL">Intake warning: ${esc(w)}</span>`).join("")}
+                ${suspicious.map((k) => `<span class="pill FAIL">Suspicious keyword: ${esc(k)}</span>`).join("")}
               </div>
             </div>
             ${fieldEntries.length ? `
               <div class="field-grid">
                 ${fieldEntries.map(([k, v]) => {
+                  const g = byName[k];
                   const val = (v && typeof v === "object") ? (v.value ?? JSON.stringify(v)) : v;
                   const quote = (v && typeof v === "object" && v.quote) ? v.quote : null;
-                  return `<div class="field-chip"><b>${esc(fmtLabel(k))}</b><div>${esc(val ?? "—")}</div>${quote ? `<div class="xs" style="margin-top:3px;font-style:italic">“${esc(quote)}”</div>` : ""}</div>`;
+                  const conf = g && typeof g.confidence === "number" ? g.confidence : null;
+                  const flags = Array.isArray(g?.uncertainty_flags) ? g.uncertainty_flags : [];
+                  return `<div class="field-chip"><b>${esc(fmtLabel(k))}</b><div>${esc(val ?? "—")}</div>${conf !== null ? `<div class="xs" style="margin-top:3px">Confidence: <span class="pill ${conf < 0.5 ? "FAIL" : conf < 0.8 ? "UNKNOWN" : "PASS"}">${conf}</span></div>` : ""}${quote ? `<div class="xs" style="margin-top:3px;font-style:italic">“${esc(quote)}”</div>` : ""}${flags.length ? `<div class="xs" style="margin-top:3px"><strong>Uncertainty:</strong> ${flags.map((f) => esc(f)).join(", ")}</div>` : ""}</div>`;
                 }).join("")}
               </div>` : `<div class="xs" style="margin-top:10px">No structured field quotes extracted for this document.</div>`}
           </div>
@@ -248,6 +285,11 @@ export function renderDocsTab(c) {
       }).join("")}
     </div>
   `;
+}
+
+export function confidencePill(conf) {
+  if (conf === null || conf === undefined) return `<span class="pill">—</span>`;
+  return `<span class="pill ${conf < 0.5 ? "FAIL" : conf < 0.8 ? "UNKNOWN" : "PASS"}">${conf}</span>`;
 }
 
 export function renderPolicyTab() {
@@ -276,6 +318,17 @@ export function renderPolicyTab() {
           <q>${esc(ci.quote)}</q>
         </div>`).join("")}</div>` : ""}
     ` : `<div class="empty" style="padding:28px 12px"><div class="muted">Try one of the quick questions above or type your own.</div></div>`}
+  `;
+}
+
+export function renderAuditStatus(verify) {
+  const verified = verify && verify.valid === true;
+  const detail = verify
+    ? `${esc(verify.checked)} event(s) checked${verify.first_broken_seq != null ? `; first broken at ${esc(verify.first_broken_seq)}` : ""}${verify.reason ? ` — ${esc(verify.reason)}` : ""}`
+    : "Audit verification unavailable for this case";
+  return `
+    <span class="pill ${verified ? "PASS" : verify ? "FAIL" : "UNKNOWN"}">${verified ? "Audit Chain: Verified" : verify ? "Audit Chain: Broken" : "Audit Chain: Unavailable"}</span>
+    <span class="xs mono">${detail}</span>
   `;
 }
 
@@ -324,6 +377,7 @@ export function renderDetail() {
           <span class="pill mono">Ref: ${esc(c.reference_date || "—")}</span>
           <span class="pill mono">ETag: ${esc(state.etag || c.version)}</span>
           ${c.is_custom ? `<span class="pill custom">CUSTOM</span>` : ""}
+          ${renderAuditStatus(state.auditVerify)}
         </div>
       </div>
       <div class="xs" style="text-align:right">

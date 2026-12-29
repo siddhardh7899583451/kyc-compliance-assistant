@@ -32,3 +32,9 @@ export function esc(v) {
 export function fmtLabel(s) {
   return String(s || "").replace(/_/g, " ");
 }
+export function shortHash(h) {
+  return h ? `${String(h).slice(0, 12)}…` : "—";
+}
+export async function fetchAuditVerify(caseId) {
+  return api(`/v1/cases/${encodeURIComponent(caseId)}/audit-verify`);
+}
