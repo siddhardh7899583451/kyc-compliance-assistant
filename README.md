@@ -157,7 +157,7 @@ Why the gate failed:
 
 - **2 false auto-approvals (`hard-029-mislabeled_document`, `hard-030-duplicate_document`):** these fixtures encode their flaw only as case-level flags (`mislabeled_document=True`, `duplicate_document=True`). The live path (`build_case_from_extractions`) does not forward those fixture flags, and the PDFs themselves contain no duplicate hash or mismatched declared/routed doc type, so the live pipeline cannot see the flaw. This is an open live-mode fixture/harness gap (fix = generate an actual duplicate document / mislabeled doc type); the offline scripted gate reads the flags directly and passes.
 - **2 conservative route misses:** `clean-ind-005` → REVIEW because the model wrapped quotes in extra single quotes (`'Applicant name: ...'`) so grounding correctly rejected them; `hard-004-diacritics_control` → REVIEW because the diacritics/"Last, First" name control failed `identity_matches_application` and `address_holder_matches`.
-- `docs/eval-results/live.md` records `Git commit: 879c551` (HEAD when the run started; the evaluated work was committed as `c6b3757`). It was also rendered before a post-run renderer fix: its "Field misses" section prints `None` even though the per-field table shows the 4 misses above, and its static note about "not by unsafe auto-clears" is inaccurate for this run (the 2 false auto-approvals are unsafe). The renderer now collects misses across buckets, so a re-run renders a clean report; none of the measured numbers in the report changed.
+- `docs/eval-results/live.md` records `Git commit: 879c551` (HEAD when the run started; the evaluated work was committed as `c6b3757`). Rendered before a post-run renderer fix: its "Field misses" section prints `None` even though the per-field table shows the 4 misses above, and its static note about "not by unsafe auto-clears" is inaccurate for this run (the 2 false auto-approvals are unsafe). The renderer now collects misses across buckets, so a re-run renders a clean report; none of the measured numbers in the report changed.
 
 ## Roadmap at a glance
 
@@ -193,7 +193,7 @@ Analyst maker-checker decision (If-Match) -> append-only audit trail
 | "LLM evaluation on analyst-reviewed cases" | 60-case labelled golden set with per-check expected outcomes, 0 false-approval gate, offline + live modes | You can defend every number and reproduce it in CI. |
 | "Full audit logs for regulators" | Append-only `audit_events` table + optimistic concurrency (`ETag` / `If-Match`) + versioned rules/prompts | Audit is a data-model property, not a log line. |
 | "In production with ~150 analysts, ~90% field extraction accuracy, ~40% faster" in a public repo | Public repo reports only its own measured eval numbers on synthetic data; employer metrics stay in work experience | Truthfulness guardrail: the portfolio project is proof-of-competency, not a re-publication of employer claims. |
-| PyTorch document-type classifier as a headline feature | Rules/template/text router first; learned classifier only as a later, eval-justified option | Adding an ML model before a baseline is slop. |
+| PyTorch document-type classifier as a headline feature | Rules/template/text router first; learned classifier only as a later, eval-justified option | Adding an ML model before a baseline is premature. |
 
 
 ---
