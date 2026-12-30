@@ -623,6 +623,56 @@ def create_app(
             "attention_checks": attention_checks,
         }
 
+    @app.get("/v1/analytics")
+    def portfolio_analytics(_: Actor = Depends(get_actor)) -> dict:
+        """Compute deterministic route, status, applicant-type, and audit integrity metrics."""
+        cases = repo.list_cases()
+        by_route: dict[str, int] = {}
+        by_status: dict[str, int] = {}
+        by_type: dict[str, int] = {}
+        fail_checks = 0
+        unknown_checks = 0
+        for c in cases:
+            r = str(c.get("route", "UNKNOWN"))
+            s = str(c.get("status", "UNKNOWN"))
+            t = str(c.get("applicant_type", "unknown"))
+            by_route[r] = by_route.get(r, 0) + 1
+            by_status[s] = by_status.get(s, 0) + 1
+            by_type[t] = by_type.get(t, 0) + 1
+            for chk in c.get("checks") or []:
+                st = str(chk.get("status", "")).upper()
+                if st == "FAIL":
+                    fail_checks += 1
+                elif st == "UNKNOWN":
+                    unknown_checks += 1
+        chain = repo.verify_event_chain()
+        return {
+            "total_cases": len(cases),
+            "by_route": dict(sorted(by_route.items())),
+            "by_status": dict(sorted(by_status.items())),
+            "by_applicant_type": dict(sorted(by_type.items())),
+            "failed_checks": fail_checks,
+            "unknown_checks": unknown_checks,
+            "audit_events_checked": chain["checked"],
+            "audit_chain_valid": bool(chain["valid"]),
+        }
+
+    @app.get("/v1/cases/{case_id}/export")
+    def export_case_bundle(case_id: str, _: Actor = Depends(get_actor)) -> dict:
+        """Export a single tamper-evident JSON audit bundle for a submitted KYC case."""
+        payload = repo.get_case(case_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        return {
+            "case_id": case_id,
+            "exported_at": _iso_now(),
+            "case": payload,
+            "kyb_summary": kyb_summary(case_id, _),
+            "evidence": case_evidence(case_id, _),
+            "audit_events": repo.list_events(case_id),
+            "audit_verify": repo.verify_event_chain(case_id),
+        }
+
     @app.get("/v1/custom-sample-options")
     def custom_sample_options(_: Actor = Depends(get_actor)) -> dict:
         return {
