@@ -16,6 +16,8 @@ export const state = {
   lastQuestion: null,
   showRawAudit: false,
   auditVerify: null,
+  evidence: null,
+  kybSummary: null,
 
   // studio
   customSamples: [],

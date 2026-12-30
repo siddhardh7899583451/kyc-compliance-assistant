@@ -1,7 +1,7 @@
 /* UI rendering — workspace (samples, queue, case detail) */
 
 import { state, setRole } from "./state.js";
-import { api, esc, fmtLabel, shortHash, fetchAuditVerify } from "./api.js";
+import { api, esc, fmtLabel, shortHash, fetchAuditVerify, fetchEvidence, fetchKybSummary } from "./api.js";
 
 let toastTimer = null;
 export function toast(msg, type = "info") {
@@ -108,6 +108,14 @@ export async function submitSample(caseId) {
     } catch (_) {
       state.auditVerify = null;
     }
+    try {
+      const [ev, kyb] = await Promise.all([fetchEvidence(caseId), fetchKybSummary(caseId)]);
+      state.evidence = ev.data;
+      state.kybSummary = kyb.data;
+    } catch (_) {
+      state.evidence = null;
+      state.kybSummary = null;
+    }
     renderDetail();
     toast(`Submitted ${caseId} → ${fmtLabel(res.data.route)}`, "success");
   } catch (err) {
@@ -132,6 +140,14 @@ export async function selectCase(caseId) {
       state.auditVerify = av.data;
     } catch (_) {
       state.auditVerify = null;
+    }
+    try {
+      const [ev, kyb] = await Promise.all([fetchEvidence(caseId), fetchKybSummary(caseId)]);
+      state.evidence = ev.data;
+      state.kybSummary = kyb.data;
+    } catch (_) {
+      state.evidence = null;
+      state.kybSummary = null;
     }
     renderQueue();
     renderDetail();
@@ -194,7 +210,21 @@ export function renderOverviewTab(c) {
   const failCount = checks.filter((x) => x.status === "FAIL").length;
   const unkCount = checks.filter((x) => x.status === "UNKNOWN").length;
   const visible = state.checkFilter === "ALL" ? checks : checks.filter((x) => x.status === state.checkFilter);
+  const kyb = state.kybSummary;
+  const kybBanner = kyb ? `
+    <div class="kyb-banner">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong>${kyb.is_corporate ? "Corporate KYB &amp; Ownership Summary" : "Compliance Check Summary"}</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span class="pill PASS">PASS: ${esc(kyb.check_counts?.PASS ?? 0)}</span>
+          <span class="pill FAIL">FAIL: ${esc(kyb.check_counts?.FAIL ?? 0)}</span>
+          <span class="pill UNKNOWN">UNKNOWN: ${esc(kyb.check_counts?.UNKNOWN ?? 0)}</span>
+        </div>
+      </div>
+      ${(kyb.kyb_checks || []).length ? `<div class="xs" style="margin-top:6px">KYB/UBO checks: ${kyb.kyb_checks.map((k) => `<span class="pill ${esc(k.status)}">${esc(k.check_id)}</span>`).join(" ")}</div>` : ""}
+    </div>` : "";
   return `
+    ${kybBanner}
     <div class="summary-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <strong>Evidence-Based Summary</strong>
@@ -277,7 +307,13 @@ export function renderDocsTab(c) {
                   const quote = (v && typeof v === "object" && v.quote) ? v.quote : null;
                   const conf = g && typeof g.confidence === "number" ? g.confidence : null;
                   const flags = Array.isArray(g?.uncertainty_flags) ? g.uncertainty_flags : [];
-                  return `<div class="field-chip"><b>${esc(fmtLabel(k))}</b><div>${esc(val ?? "—")}</div>${conf !== null ? `<div class="xs" style="margin-top:3px">Confidence: <span class="pill ${conf < 0.5 ? "FAIL" : conf < 0.8 ? "UNKNOWN" : "PASS"}">${conf}</span></div>` : ""}${quote ? `<div class="xs" style="margin-top:3px;font-style:italic">“${esc(quote)}”</div>` : ""}${flags.length ? `<div class="xs" style="margin-top:3px"><strong>Uncertainty:</strong> ${flags.map((f) => esc(f)).join(", ")}</div>` : ""}</div>`;
+                  const evDoc = state.evidence?.documents?.[idx] || null;
+                  const evField = (evDoc?.fields || []).find((f) => f.field_name === k) || null;
+                  const span = evField?.span || null;
+                  const spanHtml = span
+                    ? `<div class="quote-span">${span.line_number ? `<div class="xs" style="margin-bottom:2px">Line ${esc(span.line_number)} · ${esc(span.match_mode)}</div>` : `<div class="xs" style="margin-bottom:2px">${esc(span.match_mode)} match</div>`}${esc(span.snippet_before)}<mark>${esc(span.snippet_match)}</mark>${esc(span.snippet_after)}</div>`
+                    : "";
+                  return `<div class="field-chip"><b>${esc(fmtLabel(k))}</b><div>${esc(val ?? "—")}</div>${conf !== null ? `<div class="xs" style="margin-top:3px">Confidence: <span class="pill ${conf < 0.5 ? "FAIL" : conf < 0.8 ? "UNKNOWN" : "PASS"}">${conf}</span></div>` : ""}${quote ? `<div class="xs" style="margin-top:3px;font-style:italic">“${esc(quote)}”</div>` : ""}${spanHtml}${flags.length ? `<div class="xs" style="margin-top:3px"><strong>Uncertainty:</strong> ${flags.map((f) => esc(f)).join(", ")}</div>` : ""}</div>`;
                 }).join("")}
               </div>` : `<div class="xs" style="margin-top:10px">No structured field quotes extracted for this document.</div>`}
           </div>
