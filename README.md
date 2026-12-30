@@ -2,9 +2,9 @@
 
 > **One-liner:** A maker-checker KYC case workspace where a bounded reader returns document values with verbatim quotes, deterministic Python checks the grounded values, policy retrieval cites synthetic rules, and a human checker records review decisions.
 
-**Stage:** Offline build complete (58/58 tests, offline gate PASS) + separate Tesseract OCR benchmark + live-LLM evaluation via local LiteLLM model (**gate PASS** in `docs/eval-results/live.md`). Docker/Postgres integration remains optional.
+**Stage:** Offline build passing (`63` tests, offline gate PASS) plus a separate Tesseract OCR benchmark. The live-LLM evaluation against a local 3B model reports **gate FAIL** in `docs/eval-results/live.md` (details below). Docker/Postgres integration remains optional.
 **Resume source:** "Intelligent KYC & Compliance Document Assistant (GenAI + RAG) | Banking | Production" (page 2 of resume).
-**Purpose of this folder:** Turn that resume project into a buildable, explainable, interview-proof portfolio project using synthetic data — with the buzzword stacking removed.
+**Purpose:** Turn that resume project into a runnable, synthetic-data portfolio workspace with testable guardrails.
 
 ---
 
@@ -71,6 +71,8 @@ The FastAPI review desk serves at `http://127.0.0.1:8001/` (zero-build frontend 
   - **Field Confidence & Uncertainty Flags** next to grounded extraction fields (confidence pill + `uncertainty_flags` such as `ocr_fuzzy_grounding`, `low_field_confidence`, `quote_not_found`).
   - **Check Rule IDs & Evidence Refs** in the deterministic checks table, including `compare_names()` match class (`exact`, `formatting_only`, `fuzzy_match`, `mismatch`, `missing`) where name evidence is present.
   - **Audit Chain Status** indicator (`Verified` / `Broken` / `Unavailable`) backed by `/audit-verify`.
+  - **KYB / Ownership Summary** banner on the Overview tab backed by `/kyb-summary`.
+  - **Highlighted Source Quote Spans** in the Documents tab (`<mark>` with line numbers and match mode) backed by `/evidence`.
 
 ### Project structure
 
@@ -78,7 +80,7 @@ The FastAPI review desk serves at `http://127.0.0.1:8001/` (zero-build frontend 
 kyc-compliance-assistant/
   backend/
     src/kyc_assistant/     # FastAPI, pipeline, fixtures, custom sample builder, eval
-    tests/                 # 52 pytest checks (original + custom-sample API/UI + OCR/live-eval + hybrid RAG + prod API guards + Phase 2 hardening)
+    tests/                 # 63 pytest checks (unit, custom-sample API/UI, OCR/live-eval, hybrid RAG, prod guards, hardening, audit-chain, evidence, export)
     pyproject.toml
     requirements.txt
   frontend/
@@ -104,6 +106,10 @@ All custom data is synthetic, `SPECIMEN`-marked, scripted-mode only, and exclude
 | `GET /v1/cases/{case_id}` | any authenticated | Fetch submitted case payload (checks, documents, grounded fields, audit metadata) |
 | `GET /v1/cases/{case_id}/audit` | any authenticated | Append-only audit event list |
 | `GET /v1/cases/{case_id}/audit-verify` | any authenticated | Hash-chained audit verification report (`case_id`, `valid`, `checked`, `first_broken_seq`, `reason`) over the append-only `audit_events` SHA-256 chain; `AuditMetadata` version stamping preserved on every event |
+| `GET /v1/cases/{case_id}/evidence` | any authenticated | Grounded field evidence with source text-layer quote spans (`line_number`, `start_char`, `end_char`, context snippets) |
+| `GET /v1/cases/{case_id}/kyb-summary` | any authenticated | Corporate/UBO ownership check summary, status counts, and checks needing review |
+| `GET /v1/analytics` | any authenticated | Portfolio totals by route, status, applicant type, failed/unknown check counts, and audit chain status |
+| `GET /v1/cases/{case_id}/export` | any authenticated | Tamper-evident JSON audit bundle (`case`, `kyb_summary`, `evidence`, `audit_events`, `audit_verify`) |
 
 
 ## Verified offline evaluation
@@ -177,9 +183,9 @@ Analyst maker-checker decision (If-Match) -> append-only audit trail
 
 ---
 
-## Anti-slop summary: what changes from the resume version
+## Design trade-offs: portfolio build vs. resume description
 
-| Resume version (slop risk) | De-slopped version | Why |
+| Earlier description | This build | Why |
 |---|---|---|
 | LlamaIndex + LangChain + Pinecone + Azure AI Search + FAISS + GPT-5 + Gemini fallback | Plain Python pipeline + FastAPI + PostgreSQL (pgvector + full-text) + one LLM via LiteLLM | One store, one orchestration style, one model interface. Every extra tool must earn its place. Cloud adapters are documented, not duplicated. |
 | "Hallucination checks" as a feature name | Quote grounding gate + deterministic validators + abstain on unknown | Named mechanisms are testable. "Hallucination checks" is a marketing phrase. |
