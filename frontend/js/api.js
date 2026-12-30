@@ -38,3 +38,9 @@ export function shortHash(h) {
 export async function fetchAuditVerify(caseId) {
   return api(`/v1/cases/${encodeURIComponent(caseId)}/audit-verify`);
 }
+export async function fetchEvidence(caseId) {
+  return api(`/v1/cases/${encodeURIComponent(caseId)}/evidence`);
+}
+export async function fetchKybSummary(caseId) {
+  return api(`/v1/cases/${encodeURIComponent(caseId)}/kyb-summary`);
+}

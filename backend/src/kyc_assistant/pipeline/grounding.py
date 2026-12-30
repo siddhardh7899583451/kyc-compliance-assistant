@@ -111,3 +111,57 @@ def ground_field(
         value_matches_quote=value_matches, grounding_mode=mode, confidence=confidence,
         uncertainty_flags=flag_values, uncertainty_reasons=reasons,
     )
+
+
+def locate_quote_span(quote: str | None, document_text: str, *, context_chars: int = 48) -> dict[str, object] | None:
+    """Locate a normalized quote region in raw document text for evidence highlighting.
+
+    Returns character offsets, 1-based line number, and surrounding context snippet,
+    or ``None`` when the quote cannot be found.
+    """
+    if not quote or not document_text:
+        return None
+    raw_candidates = [quote.strip()]
+    unwrapped = _unwrap_quotes(raw_candidates[0])
+    if unwrapped != raw_candidates[0]:
+        raw_candidates.append(unwrapped.strip())
+
+    lower_doc = document_text.lower()
+    for candidate in raw_candidates:
+        if not candidate:
+            continue
+        idx = lower_doc.find(candidate.lower())
+        if idx >= 0:
+            end = idx + len(candidate)
+            before_start = max(0, idx - context_chars)
+            after_end = min(len(document_text), end + context_chars)
+            return {
+                "start_char": idx,
+                "end_char": end,
+                "line_number": document_text.count("\n", 0, idx) + 1,
+                "snippet_before": document_text[before_start:idx],
+                "snippet_match": document_text[idx:end],
+                "snippet_after": document_text[end:after_end],
+                "match_mode": "exact",
+            }
+
+    # Whitespace/punctuation-normalized fallback across collapsed tokens
+    norm_quote = normalize_text_for_grounding(unwrapped or raw_candidates[0])
+    if not norm_quote:
+        return None
+    norm_doc = normalize_text_for_grounding(document_text)
+    nidx = norm_doc.find(norm_quote)
+    if nidx < 0:
+        return None
+    nend = nidx + len(norm_quote)
+    before_start = max(0, nidx - context_chars)
+    after_end = min(len(norm_doc), nend + context_chars)
+    return {
+        "start_char": nidx,
+        "end_char": nend,
+        "line_number": None,
+        "snippet_before": norm_doc[before_start:nidx],
+        "snippet_match": norm_doc[nidx:nend],
+        "snippet_after": norm_doc[nend:after_end],
+        "match_mode": "normalized",
+    }

@@ -538,6 +538,91 @@ def create_app(
             raise HTTPException(status_code=404, detail="Case not submitted")
         return {"case_id": case_id, **repo.verify_event_chain(case_id)}
 
+    @app.get("/v1/cases/{case_id}/evidence")
+    def case_evidence(case_id: str, _: Actor = Depends(get_actor)) -> dict:
+        """Return grounded field evidence with source text-layer quote spans for reviewer UI."""
+        payload = repo.get_case(case_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        from kyc_assistant.models.enums import DocType
+        from kyc_assistant.pipeline.grounding import locate_quote_span
+        from kyc_assistant.pipeline.intake import inspect_pdf
+
+        source = cases_by_id.get(case_id)
+        if source is None:
+            custom = custom_repo.get_sample(case_id)
+            source = custom["rendered"] if custom else None
+        source_docs = source.get("documents", []) if isinstance(source, dict) else []
+        review_items = payload.get("document_review") or []
+        documents_out: list[dict] = []
+        for idx, item in enumerate(review_items):
+            meta = item.get("metadata") or {}
+            doc_text = ""
+            if idx < len(source_docs) and source_docs[idx].get("path"):
+                pdf_path = data_root / source_docs[idx]["path"]
+                if pdf_path.exists():
+                    declared_raw = source_docs[idx].get("doc_type") or meta.get("declared_type")
+                    declared = DocType(declared_raw) if declared_raw else None
+                    _doc_meta, doc_text = inspect_pdf(pdf_path, declared_type=declared, enable_ocr=False)
+            fields_out: list[dict] = []
+            for field in item.get("grounded_fields") or []:
+                span = locate_quote_span(field.get("quote"), doc_text) if doc_text else None
+                fields_out.append({
+                    "field_name": field.get("field_name"),
+                    "value": field.get("value"),
+                    "quote": field.get("quote"),
+                    "quote_found": field.get("quote_found", False),
+                    "value_matches_quote": field.get("value_matches_quote", False),
+                    "grounding_mode": field.get("grounding_mode"),
+                    "confidence": field.get("confidence"),
+                    "uncertainty_flags": field.get("uncertainty_flags", []),
+                    "span": span,
+                })
+            documents_out.append({
+                "filename": meta.get("filename"),
+                "doc_type": meta.get("declared_type") or meta.get("routed_type"),
+                "page_count": meta.get("page_count"),
+                "has_text_layer": meta.get("has_text_layer"),
+                "text_source": meta.get("text_source"),
+                "fields": fields_out,
+            })
+        return {"case_id": case_id, "documents": documents_out}
+
+    @app.get("/v1/cases/{case_id}/kyb-summary")
+    def kyb_summary(case_id: str, _: Actor = Depends(get_actor)) -> dict:
+        """Summarize deterministic KYB/corporate ownership and compliance check status."""
+        payload = repo.get_case(case_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="Case not submitted")
+        checks = payload.get("checks") or []
+        counts = {"PASS": 0, "FAIL": 0, "UNKNOWN": 0}
+        kyb_checks: list[dict] = []
+        attention_checks: list[dict] = []
+        for chk in checks:
+            status = str(chk.get("status", "UNKNOWN")).upper()
+            counts[status] = counts.get(status, 0) + 1
+            cid = str(chk.get("check_id") or chk.get("rule_id") or "").lower()
+            label = str(chk.get("label") or chk.get("summary") or chk.get("message") or "")
+            entry = {
+                "check_id": chk.get("check_id") or chk.get("rule_id"),
+                "status": status,
+                "reason": chk.get("reason") or chk.get("detail") or label,
+            }
+            if any(tok in cid for tok in ("company", "ubo", "corp", "owner", "registry", "beneficial")):
+                kyb_checks.append(entry)
+            if status != "PASS":
+                attention_checks.append(entry)
+        return {
+            "case_id": case_id,
+            "applicant_type": payload.get("applicant_type"),
+            "is_corporate": payload.get("applicant_type") == "corporate",
+            "route": payload.get("route"),
+            "status": payload.get("status"),
+            "check_counts": counts,
+            "kyb_checks": kyb_checks,
+            "attention_checks": attention_checks,
+        }
+
     @app.get("/v1/custom-sample-options")
     def custom_sample_options(_: Actor = Depends(get_actor)) -> dict:
         return {
