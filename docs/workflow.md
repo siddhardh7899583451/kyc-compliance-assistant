@@ -2,6 +2,8 @@
 
 See the [combined portfolio workflow diagram](../../PROJECT_WORKFLOWS.md#project-1--kyc--compliance-assistant).
 
+![KYC & Compliance Assistant Workflow Diagram](workflow-diagram.svg)
+
 ```mermaid
 flowchart TD
   A[Synthetic SPECIMEN document packet] --> B[Size, PDF signature, SHA-256, duplicate detection]
