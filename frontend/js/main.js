@@ -1,55 +1,85 @@
 /* Main entry — wire modules and start the app */
 
 import { state, setRole } from "./state.js";
-import { api, esc } from "./api.js";
 import * as ui from "./ui.js";
 import * as studio from "./studio.js";
+import * as ux from "./ux.js";
 
 window.appState = state;
 
+function pickQuick(kind) {
+  if (kind === "clean") return state.samples.find((x) => x.expected_route === "AUTO_CLEARED");
+  if (kind === "injection") return state.samples.find((x) => x.case_id.includes("injection"));
+  if (kind === "reject") return state.samples.find((x) => x.expected_route === "REJECTED_PENDING_CONFIRMATION");
+  return null;
+}
+
+function runQuick(kind) {
+  const s = pickQuick(kind);
+  if (s) {
+    ux.goTab("workspace");
+    ui.submitSample(s.case_id);
+  } else {
+    ui.toast("The matching sample is not available yet. Wait for the pack to load.", "error");
+  }
+}
+
 function wireGuideModal() {
-  const guideBtn = document.getElementById("guideBtn");
   const guideModal = document.getElementById("guideModal");
-  const guideCloseBtn = document.getElementById("guideCloseBtn");
-  if (!guideBtn || !guideModal || !guideCloseBtn) return;
-  const closeGuide = () => {
-    guideModal.hidden = true;
-    guideBtn.focus();
-  };
-  guideBtn.onclick = () => {
-    guideModal.hidden = false;
-    guideCloseBtn.focus();
-  };
-  guideCloseBtn.onclick = closeGuide;
-  guideModal.onclick = (e) => {
-    if (e.target === guideModal) closeGuide();
-  };
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !guideModal.hidden) closeGuide();
+  if (!guideModal) return;
+  ux.wireModal({
+    backdrop: guideModal,
+    openButton: "guideBtn",
+    closeButton: "guideCloseBtn",
   });
+  const resetBtn = document.getElementById("resetOnboardingBtn");
+  if (resetBtn) resetBtn.onclick = () => { ux.resetOnboarding(); ui.toast("Checklist reset", "success"); };
+}
+
+function applyTab(tab) {
+  const studioPanel = document.getElementById("studioPanel");
+  const primaryWorkspace = document.querySelector("main.shell > .workspace");
+  const kpiGrid = document.getElementById("kpiGrid");
+  if (!studioPanel) return;
+  const inStudio = tab === "studio";
+  studioPanel.style.display = inStudio ? "block" : "none";
+  if (primaryWorkspace) primaryWorkspace.style.display = inStudio ? "none" : "";
+  if (kpiGrid) kpiGrid.style.display = inStudio ? "none" : "";
+  if (inStudio) window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function handleDeepLink() {
+  const params = new URLSearchParams(window.location.search);
+  const scenario = params.get("scenario");
+  if (!scenario) return;
+  // Wait until the sample pack is loaded (loadInitial runs in parallel below).
+  for (let i = 0; i < 50 && !state.samples.length; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const map = { clean: "clean", injection: "injection", reject: "reject" };
+  const kind = map[scenario];
+  if (kind) {
+    // Let the initial render settle, then launch the scenario.
+    setTimeout(() => runQuick(kind), 250);
+  }
 }
 
 async function init() {
+  // --- v2 experience layer ---
+  ux.initTheme();
+  ux.initOnboarding({
+    steps: [
+      { id: "submit", label: "Submit a sample case (try “+ Quick Clean”)" },
+      { id: "inspect", label: "Open a case and inspect checks & documents" },
+      { id: "decide", label: "Switch to Checker and record a decision" },
+    ],
+  });
+  ux.initTabs({ defaultTab: "workspace", onChange: applyTab });
+  ux.initArrowNavigation();
   wireGuideModal();
+
   await ui.loadInitial();
   await studio.initStudio();
-
-  // Top nav tabs (workspace / studio)
-  const navLinks = document.querySelectorAll(".top-links a[data-tab]");
-  const studioPanel = document.getElementById("studioPanel");
-  navLinks.forEach((link) => {
-    link.onclick = (e) => {
-      const tab = link.dataset.tab;
-      e.preventDefault();
-      if (tab === "studio") {
-        studioPanel.style.display = "block";
-        window.scrollTo({ top: 0, behavior: "smooth" });
-      } else {
-        studioPanel.style.display = "none";
-      }
-      navLinks.forEach((l) => l.classList.toggle("active", l === link));
-    };
-  });
 
   // Role switch
   document.getElementById("roleMaker").onclick = () => { setRole("maker"); ui.renderDetail(); };
@@ -74,18 +104,18 @@ async function init() {
       ui.renderQueue();
     };
   });
-  document.getElementById("quickClean").onclick = () => {
-    const s = state.samples.find((x) => x.expected_route === "AUTO_CLEARED");
-    if (s) ui.submitSample(s.case_id);
-  };
-  document.getElementById("quickInjection").onclick = () => {
-    const s = state.samples.find((x) => x.case_id.includes("injection"));
-    if (s) ui.submitSample(s.case_id);
-  };
-  document.getElementById("quickReject").onclick = () => {
-    const s = state.samples.find((x) => x.expected_route === "REJECTED_PENDING_CONFIRMATION");
-    if (s) ui.submitSample(s.case_id);
-  };
+  document.getElementById("quickClean").onclick = () => runQuick("clean");
+  document.getElementById("quickInjection").onclick = () => runQuick("injection");
+  document.getElementById("quickReject").onclick = () => runQuick("reject");
+
+  // Empty-state CTAs
+  const emptyClean = document.getElementById("emptyQuickClean");
+  if (emptyClean) emptyClean.onclick = () => runQuick("clean");
+  const emptyInjection = document.getElementById("emptyQuickInjection");
+  if (emptyInjection) emptyInjection.onclick = () => runQuick("injection");
+
+  // Deep links from the Demo Hub / guide (?scenario=clean|injection|reject)
+  handleDeepLink();
 }
 
 init().catch((err) => {

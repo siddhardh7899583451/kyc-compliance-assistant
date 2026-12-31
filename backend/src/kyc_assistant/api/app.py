@@ -8,6 +8,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from kyc_assistant.api.auth import Actor, get_actor, validate_runtime_auth_config
@@ -16,7 +17,7 @@ from kyc_assistant.db.sqlite_repo import SQLiteRepository, VersionConflictError
 from kyc_assistant.fixtures.custom_samples import CORPORATE_SCENARIOS, SCENARIOS, KycSampleInput, build_custom_kyc_case
 from kyc_assistant.fixtures.generator import generate_dataset
 from kyc_assistant.models.enums import CaseRoute
-from kyc_assistant.paths import DATA_DIR, FRONTEND_DIR
+from kyc_assistant.paths import DATA_DIR, FRONTEND_DIR, PROJECT_ROOT
 from kyc_assistant.pipeline.case_engine import evaluate_case
 from kyc_assistant.pipeline.document_review import (
     build_audit_metadata,
@@ -79,6 +80,51 @@ def _iso_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+APP_VERSION = "2.0.0"
+
+# Human-first recovery guidance layered on top of the technical ``detail`` field.
+# The original detail is always preserved for API consumers and tests.
+_ERROR_GUIDANCE: dict[int, tuple[str, str]] = {
+    400: ("The request could not be understood.", "Check the highlighted fields and try again."),
+    401: ("Please sign in to continue.", "Use the role switch in the top bar, then retry."),
+    403: ("Your current role cannot perform this action.", "Switch to the required role in the top bar, then retry."),
+    404: ("That item could not be found.", "Refresh the list and try again."),
+    409: ("This item changed or is not ready for that action.", "Reload it to see the latest state, then try again."),
+    412: ("This case was updated by someone else while you had it open.", "Click Reload to load the latest version, then try again."),
+    413: ("That file or payload is too large.", "Remove large files or shorten the content, then retry."),
+    422: ("Some details need attention before this can be saved.", "Fix the highlighted fields and try again."),
+    429: ("Too many attempts in a short period.", "Wait a few seconds, then retry."),
+    500: ("The local server hit an unexpected problem.", "Check the minimized server window for details, then retry."),
+}
+
+
+def _guidance_for(status_code: int, detail: object = "") -> tuple[str, str]:
+    user_message, action = _ERROR_GUIDANCE.get(
+        status_code, ("Something did not work as expected.", "Please try again.")
+    )
+    text = str(detail or "").lower()
+    if status_code == 403:
+        if "checker" in text:
+            action = "Switch to Checker role in the top bar, then retry."
+        elif "maker" in text:
+            action = "Switch to Maker role in the top bar, then retry."
+    if status_code in (409, 412) and any(w in text for w in ("version", "etag", "changed", "updated", "stale")):
+        action = "Click Reload to load the latest version, then try again."
+    return user_message, action
+
+
+def _field_errors(exc: RequestValidationError) -> list[dict[str, str]]:
+    field_errors: list[dict[str, str]] = []
+    try:
+        for err in exc.errors():
+            loc = err.get("loc") or ()
+            field = ".".join(str(part) for part in loc if part not in ("body", "query", "path")) or "form"
+            field_errors.append({"field": field, "message": str(err.get("msg", "Invalid value"))})
+    except Exception:
+        return []
+    return field_errors
+
+
 def _generate_case_id(existing: set[str], desired: str | None) -> str:
     if desired:
         if not _CUSTOM_ID_RE.fullmatch(desired):
@@ -124,7 +170,18 @@ def create_app(
     repo = SQLiteRepository(db_path)
     custom_repo = CustomSampleRepository(db_path)
     rag = PolicyAssistant()
-    app = FastAPI(title="KYC & Compliance Document Assistant", version="1.0.0")
+    app = FastAPI(title="KYC & Compliance Document Assistant", version=APP_VERSION)
+
+    # The static Demo Hub is opened from file:// and polls /health cross-origin.
+    # The service binds to 127.0.0.1 and uses local dev bearer tokens; production
+    # deployments must restrict origins via a reverse proxy / environment policy.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     import logging
     import os
@@ -205,20 +262,33 @@ def create_app(
         return response
 
     @app.exception_handler(HTTPException)
-    async def problem_http_handler(_, exc: HTTPException) -> JSONResponse:
+    async def problem_http_handler(_: Request, exc: HTTPException) -> JSONResponse:
+        user_message, suggested_action = _guidance_for(exc.status_code, exc.detail)
         return JSONResponse(
             status_code=exc.status_code,
             content={"type": "about:blank", "title": "Request failed", "status": exc.status_code,
-                     "detail": exc.detail},
+                     "detail": exc.detail,
+                     "user_message": user_message,
+                     "suggested_action": suggested_action},
             media_type="application/problem+json",
         )
 
     @app.exception_handler(RequestValidationError)
-    async def problem_validation_handler(_, exc: RequestValidationError) -> JSONResponse:
+    async def problem_validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        field_errors = _field_errors(exc)
+        if field_errors:
+            user_message = "Please correct: " + "; ".join(
+                f"{fe['field']} ({fe['message']})" for fe in field_errors[:3]
+            )
+        else:
+            user_message = "Some submitted fields were not valid."
         return JSONResponse(
             status_code=422,
             content={"type": "about:blank", "title": "Invalid request", "status": 422,
-                     "detail": str(exc.errors())},
+                     "detail": str(exc.errors()),
+                     "user_message": user_message,
+                     "suggested_action": "Fix the highlighted fields and try again.",
+                     "field_errors": field_errors},
             media_type="application/problem+json",
         )
 
@@ -242,13 +312,54 @@ def create_app(
                 "<a href='/docs'>API Docs</a></body></html>"
             )
 
+    # --- Shared Demo Hub (read-only) + workflow doc ---------------------
+    demo_dir = PROJECT_ROOT.parent / "demo"
+    if demo_dir.is_dir():
+        app.mount("/hub", StaticFiles(directory=str(demo_dir), html=True), name="demo-hub")
+
+    @app.get("/workflows", response_class=HTMLResponse, include_in_schema=False)
+    def workflows_doc() -> HTMLResponse:
+        import html as _html
+
+        md_path = PROJECT_ROOT.parent / "PROJECT_WORKFLOWS.md"
+        try:
+            body = md_path.read_text(encoding="utf-8")
+        except OSError:
+            body = "Workflow document not found."
+        return HTMLResponse(
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<title>Workflow diagrams · KYC Case Desk</title>"
+            "<style>body{font:15px/1.6 Segoe UI,system-ui,sans-serif;max-width:920px;margin:0 auto;"
+            "padding:32px 20px;color:#142a35}pre{white-space:pre-wrap;word-break:break-word;"
+            "background:#f5f9fa;border:1px solid #d5e0e3;border-radius:12px;padding:18px}"
+            "a{color:#126e70;font-weight:700}.bar{margin-bottom:16px}</style></head><body>"
+            "<div class='bar'><a href='/hub/'>← Back to Demo Hub</a> · <a href='/'>KYC Case Desk</a></div>"
+            f"<pre>{_html.escape(body)}</pre></body></html>"
+        )
+
     @app.get("/health")
-    def health() -> dict[str, str]:
+    def health() -> dict:
+        db_status = "ok"
+        try:
+            repo.list_cases()
+        except Exception:
+            db_status = "error"
+        custom_count = 0
+        try:
+            custom_count = len(custom_repo.list_samples())
+        except Exception:
+            custom_count = 0
         return {
             "status": "ok",
             "service": "kyc-compliance-assistant",
+            "app_version": APP_VERSION,
             "mode": "live-llm" if is_live_reader(active_reader) else "offline-scripted",
             "ocr": "tesseract" if ocr_available() else "unavailable",
+            "seeded_count": len(source_cases),
+            "benchmark_count": 60,
+            "custom_count": custom_count,
+            "db_status": db_status,
         }
 
     @app.get("/ready")

@@ -8,6 +8,19 @@
 
 ---
 
+## 🚀 30-Second Quickstart
+
+1. **Start everything:** double-click [`START_DEMO.bat`](../START_DEMO.bat) in the parent `INTERVIEW PROJECTS` folder. It checks Python, dependencies, and ports, builds the frozen data on first run, starts both apps, and opens the **Demo Hub**.
+2. **Open this app:** [http://127.0.0.1:8001/](http://127.0.0.1:8001/) (the Payment Console is on [:8000](http://127.0.0.1:8000/)). The Demo Hub shows live **Online/Offline** status and one-click scenario deep links.
+3. **Try the safety flow:** click **+ Quick Injection** (or **+ Quick Reject**), open the case to inspect checks and source quotes, then switch the top toggle to **Checker** and record a decision. The in-app **? Guide** and the [2-minute guide](../demo/guide.html) walk through it.
+4. **Stop cleanly:** double-click [`STOP_DEMO.bat`](../STOP_DEMO.bat) — no need to hunt for minimized windows.
+
+No Docker, API keys, or internet connection are required. The frozen benchmark stays at **60 KYC cases**; anything you create in **Fake Data Studio** is custom practice data and is excluded from benchmark counts.
+
+> New in v2.0: URL-hash tabs, a case progress tracker, one-click role handoff, plain-English labels with **Technical details** disclosure, inline validation, guided confirmation dialogs, light/dark + high-contrast themes, keyboard/ARIA improvements, and print-friendly case summaries.
+
+---
+
 ## Folder map
 
 | File | What is in it |
